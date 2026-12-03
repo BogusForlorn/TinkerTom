@@ -12,10 +12,10 @@ from unittest.mock import patch
 
 from tinkertom.agents import (_copilot_failure_category, _copilot_token_class,
                               _copilot_remote_flags, _redact_copilot_token, active_config, agent_call, git_snapshot,
-                              git_snapshot_changed, helper_command, helpers_waiting)
+                              git_snapshot_changed, helper_command, helpers_waiting, rubber_duck_route)
 from tinkertom.beads import beads_call
 from tinkertom.config import Config
-from tinkertom.mcp import available_tools, response
+from tinkertom.mcp import TOOLS, available_tools, call as mcp_call, response
 from tinkertom.mcp import bootstrap_context
 from tinkertom.process import run_process
 
@@ -53,6 +53,79 @@ class HelperTests(unittest.TestCase):
 
     def calls(self):
         return [json.loads(x) for x in (self.workspace / 'calls.jsonl').read_text().splitlines()]
+
+    def test_rubber_duck_route_identities_and_loaded_config(self):
+        expected = {
+            ('codex', 'general'): ('claude', 'opus'),
+            ('claude', 'general'): ('codex', 'gpt-5.6-sol'),
+            ('codex', 'authorized_security'): ('claude', 'claude-opus-4-6'),
+            ('claude', 'authorized_security'): ('codex', 'gpt-daybreak-blue-latest'),
+        }
+        for (parent, profile), (provider, model) in expected.items():
+            config = Config(provider=parent, rubber_duck_profile=profile).validate()
+            with self.subTest(parent=parent, profile=profile), patch.dict(os.environ, TINKERTOM_PROVIDER=parent), patch('tinkertom.agents.active_config') as loader:
+                route = rubber_duck_route(self.workspace, config)
+            loader.assert_not_called()
+            self.assertEqual((route['provider'], route['model'], route['profile']), (provider, model, profile))
+
+    def test_authorized_security_fallback_route_boundaries(self):
+        config = Config(provider='codex', rubber_duck_profile='authorized_security').validate()
+        primary = rubber_duck_route(self.workspace, config)
+        self.assertEqual(primary['provider'], 'claude')
+        from tinkertom.agents import authorized_security_refusal_fallback_route
+        self.assertEqual(authorized_security_refusal_fallback_route(self.workspace, config, primary)['model'],
+                         config.codex_security_duck_model)
+        for parent, profile, provider in [('claude', 'authorized_security', 'codex'),
+                                          ('codex', 'general', 'claude'),
+                                          ('codex', 'authorized_security', 'codex')]:
+            route = {'parent_provider': parent, 'provider': provider, 'model': 'm', 'profile': profile}
+            self.assertIsNone(authorized_security_refusal_fallback_route(
+                self.workspace, Config(provider=parent, rubber_duck_profile=profile).validate(), route))
+
+    def test_security_fallback_codex_argv_is_low_effort_toolless_and_sessionless(self):
+        from dataclasses import replace
+        directory = self.workspace / 'task'; directory.mkdir()
+        config = replace(Config(), provider='codex', model='gpt-daybreak-blue-latest', permissions='yolo')
+        argv = helper_command(config, 'stale-session', True, directory, self.workspace,
+                              reasoning_effort='low', sessionless=True)
+        self.assertIn('--ignore-user-config', argv)
+        self.assertIn('--no-session-persistence', argv)
+        self.assertIn('model_reasoning_effort="low"', argv)
+        self.assertIn('sandbox_mode="read-only"', argv)
+        self.assertNotIn('stale-session', argv)
+        self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', argv)
+
+    def test_authorized_security_fallback_agent_call_uses_isolated_codex_route(self):
+        (self.workspace / 'tinkertom.toml').write_text(
+            'rubber_duck_profile="authorized_security"\nreset_buffer_seconds=0\nretry_seconds=0.01\n')
+        self.scenario(['review'])
+        value, error = agent_call('authorized_security_refusal_fallback',
+                                  {'proposal': 'Fallback review', 'force': False}, self.workspace)
+        self.assertFalse(error, value)
+        result = json.loads(value)
+        self.assertEqual((result['provider'], result['model'], result['profile']),
+                         ('codex', 'gpt-daybreak-blue-latest', 'authorized_security'))
+        call = self.calls()[0]
+        argv = call['argv']
+        self.assertEqual(call['provider'], 'codex')
+        self.assertIn('--ignore-user-config', argv)
+        self.assertIn('--no-session-persistence', argv)
+        self.assertIn('model_reasoning_effort="low"', argv)
+        self.assertIn('sandbox_mode="read-only"', argv)
+        self.assertNotIn('--resume', argv)
+        self.assertNotIn('stale-session', argv)
+        self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', argv)
+
+        for profile, parent in [('general', 'codex'), ('authorized_security', 'claude')]:
+            with self.subTest(profile=profile, parent=parent):
+                (self.workspace / 'tinkertom.toml').write_text(
+                    f'rubber_duck_profile="{profile}"\nreset_buffer_seconds=0\nretry_seconds=0.01\n')
+                self.scenario(['review'])
+                with patch.dict(os.environ, TINKERTOM_PROVIDER=parent):
+                    with self.assertRaises(ValueError):
+                        agent_call('authorized_security_refusal_fallback',
+                                   {'proposal': 'Rejected fallback'}, self.workspace)
+                self.assertFalse((self.workspace / 'calls.jsonl').exists())
 
     def test_copilot_diagnostics_are_safe_and_ordered(self):
         token = 'github_pat_sensitive-value'
@@ -538,6 +611,7 @@ class HelperTests(unittest.TestCase):
             names = {tool['name'] for tool in available_tools(self.workspace)}
             self.assertNotIn('rubber_duck', names)
             self.assertNotIn('code_worker', names)
+            self.assertNotIn('ecosystem_radar', names)
             self.assertEqual(os.environ['TINKERTOM_MANAGED'], '1')
         with self.assertRaisesRegex(ValueError, 'does not exist'):
             bootstrap_context(self.workspace, self.workspace / '.tinkertom/missing.json',
@@ -558,7 +632,52 @@ class HelperTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 agent_call('code_worker', args, self.workspace)
         (self.workspace / 'tinkertom.toml').write_text('beads=false\ndelegate_coding=false\nrubber_duck=false\n')
-        self.assertEqual(len(available_tools(self.workspace)), 5)
+        names = {tool['name'] for tool in available_tools(self.workspace)}
+        self.assertTrue({'run', 'read', 'symbols', 'wait_status', 'handover', 'ecosystem_radar'} <= names)
+
+    def test_run_and_long_test_schema_limits_and_dispatch(self):
+        schemas = {tool['name']: tool['inputSchema'] for tool in TOOLS}
+        self.assertEqual(schemas['run']['properties']['timeout']['default'], 900)
+        self.assertEqual(schemas['run']['properties']['timeout']['maximum'], 900)
+        self.assertEqual(schemas['long_test']['properties']['timeout']['default'], 3600)
+        self.assertEqual(schemas['long_test']['properties']['timeout']['maximum'], 14400)
+        self.assertIn('long_test', {tool['name'] for tool in available_tools(self.workspace)})
+        with patch('tinkertom.mcp.compact', return_value=3) as compact:
+            value, error = mcp_call('long_test', {
+                'command': 'make test', 'max_bytes': 512, 'timeout': 14400, 'raw': True}, self.workspace)
+        self.assertTrue(error)
+        self.assertIn('exit_code: 3', value)
+        compact.assert_called_once_with([], self.workspace, 512, 14400, shell='make test', raw=True,
+                                        use_rtk=True, headroom=True)
+        with self.assertRaisesRegex(ValueError, 'run timeout must be 1..900'):
+            mcp_call('run', {'command': 'true', 'timeout': 901}, self.workspace)
+        with self.assertRaisesRegex(ValueError, 'long_test timeout must be 1..14400'):
+            mcp_call('long_test', {'command': 'true', 'timeout': 14401}, self.workspace)
+        with self.assertRaisesRegex(ValueError, 'long_test timeout must be 1..14400'):
+            mcp_call('long_test', {'command': 'true', 'timeout': True}, self.workspace)
+
+    def test_long_test_managed_publication_denial(self):
+        with patch.dict(os.environ, {'TINKERTOM_MANAGED': '1'}), \
+                patch('tinkertom.mcp.publication_denial', return_value='publication denied') as denial, \
+                patch('tinkertom.mcp.compact') as compact:
+            with self.assertRaisesRegex(ValueError, 'publication denied'):
+                mcp_call('long_test', {'command': 'git push', 'timeout': 1}, self.workspace)
+        denial.assert_called_once_with('git push')
+        compact.assert_not_called()
+
+    def test_helper_mode_rejects_ecosystem_radar_before_dispatch(self):
+        with patch.dict(os.environ, TINKERTOM_HELPER='1'), \
+                patch('tinkertom.ecosystem_service.ecosystem_call') as dispatch:
+            with self.assertRaisesRegex(ValueError, 'unavailable'):
+                mcp_call('ecosystem_radar', {'action': 'status'}, self.workspace)
+        dispatch.assert_not_called()
+
+    def test_helper_mode_rejects_advisory_inbox_before_dispatch(self):
+        with patch.dict(os.environ, TINKERTOM_HELPER='1'), \
+                patch('tinkertom.ecosystem_delivery.advisory_inbox') as dispatch:
+            with self.assertRaisesRegex(ValueError, 'unavailable'):
+                mcp_call('ecosystem_advisories', {'action': 'list'}, self.workspace)
+        dispatch.assert_not_called()
 
     def test_headless_timeout_excludes_live_helper_wait_only(self):
         directory = self.workspace / '.tinkertom/agents/test'

@@ -15,7 +15,7 @@ from .handover import handover_context
 
 COORDINATOR_POLICY = """
 You are the coordinating and reviewing model for this TinkerTom session. Implementation changes go through the code_worker MCP tool with a bounded task and explicit file scope. The main coordinator plans, reviews worker diffs, requests worker corrections, runs acceptance checks, and delivers the result.
-Do not directly edit source files or use TinkerTom's run tool or shell commands to rewrite source as a delegation bypass. TinkerTom run is for diagnostics, tests, and git inspection only. Do not retain or invent a small-direct-edit exception. TinkerTom MCP read, symbols, run, rubber_duck, code_worker, and related tools remain available.
+Do not directly edit source files or use TinkerTom's run tool or shell commands to rewrite source as a delegation bypass. TinkerTom run is for diagnostics, tests, and git inspection only; use long_test for suites expected to exceed run's 900-second ceiling. Do not retain or invent a small-direct-edit exception. TinkerTom MCP read, symbols, run, long_test, rubber_duck, code_worker, and related tools remain available.
 Never commit, push, open PRs, tag, publish or deploy. Workers never stage/commit/push. Complete/deliver means verified unstaged working-tree changes; ambiguous ship/release/deploy language is not authorization. TinkerTom has no publication mechanism: provide exact terminal commands for the user to run locally.
 """
 
@@ -34,13 +34,13 @@ def coordinator_context(coordinator_edits=False):
     return INSTRUCTIONS + coordinator_policy(coordinator_edits)
 
 CLAUDE_POLICY = """
-Claude-native integration policy: TinkerTom MCP tools may be deferred until they are needed. If they are visible, call them directly; otherwise use ToolSearch to discover mcp__tinkertom__read, mcp__tinkertom__symbols, mcp__tinkertom__run, mcp__tinkertom__code_worker, mcp__tinkertom__rubber_duck, mcp__tinkertom__beads, and mcp__tinkertom__handover. Rediscover these tools after resume or compaction. Use code_worker for implementation and let the TinkerTom configuration choose its smaller model.
+Claude-native integration policy: TinkerTom MCP tools may be deferred until they are needed. If they are visible, call them directly; otherwise use ToolSearch to discover mcp__tinkertom__read, mcp__tinkertom__symbols, mcp__tinkertom__run, mcp__tinkertom__long_test, mcp__tinkertom__code_worker, mcp__tinkertom__rubber_duck, mcp__tinkertom__beads, and mcp__tinkertom__handover. Rediscover these tools after resume or compaction. Use long_test for suites expected to exceed run's 900-second ceiling. Use code_worker for implementation and let the TinkerTom configuration choose its smaller model.
 """
 
 INSTRUCTIONS = """
 The user authorizes TinkerTom’s rubber-duck tool to send relevant repository source code, tests, setup scripts, documentation, diffs, and implementation context to the configured opposite-provider reviewer through the user's existing provider login. This covers repeated reviews during this project’s development until revoked. Exclude credentials, secrets, customer data, and engagement findings unless separately authorized. Ask only when a request falls outside this scope.
 TinkerTom local suite is available through the tinkertom MCP server.
-Prefer its run tool for verbose commands: RTK -> deduplication -> local Headroom -> bounded preview, with saved logs and exit status. Use focused read/symbols tools. Inspect raw logs when exact output matters. Avoid repeating full-file reads and unchanged context; retain native compaction and session history.
+Prefer its run tool for verbose commands: RTK -> deduplication -> local Headroom -> bounded preview, with saved logs and exit status. Use long_test for long-running suites/builds that need up to 14400 seconds. Use focused read/symbols tools. Inspect raw logs when exact output matters. Avoid repeating full-file reads and unchanged context; retain native compaction and session history.
 Work autonomously on the user's current coding task until complete or a concrete blocker needs input. Keep brief milestone/recovery notes in .tinkertom/checkpoint.md for long tasks; inspect working files before retrying interrupted actions.
 """ + """
 Use rubber_duck to challenge significant plans, uncertain assumptions or consequential changes before finalizing. Supply a concise proposal and evidence; evaluate the critique rather than treating another model as ground truth. It uses the opposite provider's CLI. Avoid repeatedly asking for identical critiques; results are cached.

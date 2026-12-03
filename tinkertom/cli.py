@@ -63,6 +63,36 @@ def add_overrides(parser):
     parser.add_argument("--max-turns", type=int, help="Total completed-turn limit; 0 is unlimited")
 
 
+def _radar_port(value):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("port must be an integer from 0 to 65535")
+    if isinstance(parsed, bool) or not 0 <= parsed <= 65535:
+        raise argparse.ArgumentTypeError("port must be an integer from 0 to 65535")
+    return parsed
+
+
+def _radar_interval(value):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("interval must be 0 or an integer from 60 to 86400 seconds")
+    if isinstance(parsed, bool) or not (parsed == 0 or 60 <= parsed <= 86400):
+        raise argparse.ArgumentTypeError("interval must be 0 or an integer from 60 to 86400 seconds")
+    return parsed
+
+
+def _radar_github_id(value):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("github-id must be a positive integer from 1 to 9223372036854775807")
+    if isinstance(parsed, bool) or not 1 <= parsed <= 2**63 - 1:
+        raise argparse.ArgumentTypeError("github-id must be a positive integer from 1 to 9223372036854775807")
+    return parsed
+
+
 def overrides(args):
     return {key: getattr(args, key, None) for key in ("provider", "permissions", "model", "executable", "max_turns")}
 
@@ -125,6 +155,23 @@ def parser():
     compact_parser.add_argument("--raw", action="store_true", help="Exact uncompressed output without a footer")
     compact_parser.add_argument("--shell", help="Execute a Bash command string, preserving its quoting")
     compact_parser.add_argument("argv", nargs=argparse.REMAINDER)
+    radar = sub.add_parser("radar", help="Register and inspect the provider-neutral ecosystem radar")
+    radar_sub = radar.add_subparsers(dest="radar_command", required=True)
+    register = radar_sub.add_parser("register", help="Register the current workspace with the radar")
+    register.add_argument("--name")
+    register.add_argument("--purpose")
+    register.add_argument("--interest", action="append")
+    register.add_argument("--ignore", action="append")
+    register.add_argument("--platform", action="append")
+    register.add_argument("--constraint", action="append")
+    register.add_argument("--exclude", action="append")
+    radar_sub.add_parser("run", help="Run one bounded radar cycle")
+    radar_sub.add_parser("status", help="Show the read-only radar dashboard snapshot")
+    send = radar_sub.add_parser("send", help="Deliver one advisory to the current registered workspace")
+    send.add_argument("--github-id", required=True, type=_radar_github_id)
+    dashboard = radar_sub.add_parser("dashboard", help="Serve the read-only local radar dashboard")
+    dashboard.add_argument("--port", type=_radar_port, default=8765)
+    dashboard.add_argument("--interval", type=_radar_interval, default=3600)
     read = sub.add_parser("read", help="Read a file range or Python symbol")
     read.add_argument("path", type=Path)
     read.add_argument("--start", type=int, default=1)
@@ -210,6 +257,70 @@ def send_message(store: Store, task_id: str, message: str) -> int:
     return launch(store, task_id, resume=False, changes={}, wake=True)
 
 
+def _radar_store():
+    from .ecosystem import RadarStore, radar_home
+    return RadarStore(radar_home())
+
+
+def _radar_register(workspace, args, store):
+    annotations = {
+        "purpose": args.purpose,
+        "interests": args.interest,
+        "ignored_categories": args.ignore,
+        "supported_platforms": args.platform,
+        "constraints": args.constraint,
+        "deliberate_exclusions": args.exclude,
+    }
+    project_id = store.add_project(workspace, name=args.name, annotations=annotations)
+    project = next((item for item in store.list_projects() if item.get("id") == project_id), None) or {}
+    print(json.dumps({"registered": True, "project_id": project_id,
+                      "name": project.get("name"), "annotations": project.get("annotations", {})},
+                     sort_keys=True))
+    return 0
+
+
+def _run_radar_command(workspace, args):
+    from .ecosystem_dashboard import DashboardServer, build_snapshot
+    from .ecosystem_scheduler import run_radar_cycle
+
+    store = _radar_store()
+    if args.radar_command == "register":
+        return _radar_register(workspace, args, store)
+    if args.radar_command == "run":
+        print(json.dumps(run_radar_cycle(store, radar_home=store.root), sort_keys=True))
+        return 0
+    if args.radar_command == "status":
+        print(json.dumps(build_snapshot(store, workspace), sort_keys=True))
+        return 0
+    if args.radar_command == "send":
+        project = next((item for item in store.list_projects()
+                        if item.get("host_path") == str(workspace.resolve())), None)
+        if project is None:
+            raise ValueError(f"workspace is not registered with the radar: {workspace.resolve()}")
+        from .ecosystem_delivery import deliver_advisory
+        result = deliver_advisory(store, project["id"], args.github_id)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+
+    interval = None if args.interval == 0 else args.interval
+    server = DashboardServer(workspace, store=store, port=args.port, scheduler_interval=interval)
+    try:
+        address = server.start()
+        host, port = address if address is not None else (server.host, server.port)
+        print(json.dumps({
+            "url": f"http://{host}:{port}",
+            "scheduler": {"enabled": interval is not None, "interval": interval},
+            "advisory": "Advisory only: human triage; no automatic integration or dashboard mutations.",
+            "note": "Tailscale Serve may proxy this loopback URL.",
+        }, sort_keys=True), flush=True)
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        server.close()
+
+
 def wake_task(store: Store, task_id: str) -> int:
     while True:
         state = store.load(task_id)
@@ -247,7 +358,15 @@ def main(argv=None) -> int:
         argv.append("codex")
     if argv[index] in {"codex", "claude"}:
         argv.insert(index + 1, "--")
-    args = parser().parse_args(argv)
+    try:
+        args = parser().parse_args(argv)
+    except SystemExit as exc:
+        # Radar validation is part of the normal CLI error contract. Keep
+        # argparse's direct parser behavior unchanged for callers that use it
+        # as a library, while main() returns the usual non-zero error code.
+        if index < len(argv) and argv[index] == "radar":
+            return exc.code if isinstance(exc.code, int) else 2
+        raise
     try:
         workspace = args.workspace.resolve()
         if not workspace.is_dir():
@@ -276,6 +395,8 @@ def main(argv=None) -> int:
         if args.command == "compact":
             return compact(args.argv, workspace, args.max_bytes, args.timeout, use_rtk=args.rtk and os.environ.get("TINKERTOM_RTK", "1") == "1",
                            headroom=not args.no_headroom and os.environ.get("TINKERTOM_HEADROOM", "1") == "1", raw=args.raw, shell=args.shell)
+        if args.command == "radar":
+            return _run_radar_command(workspace, args)
         if args.command in {"read", "symbols"}:
             path = args.path if args.path.is_absolute() else workspace / args.path
             print(symbols(path) if args.command == "symbols" else read_file(path, args.start, args.end, args.symbol), end="\n")

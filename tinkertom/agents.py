@@ -311,15 +311,21 @@ def selected_files(workspace, files):
     return selected
 
 
-def helper_command(config, session, review, directory, workspace):
-    argv = command(config, session)
+def helper_command(config, session, review, directory, workspace, *, reasoning_effort=None, sessionless=False):
+    argv = command(config, None if sessionless else session)
     if config.provider == "codex":
-        argv[-1:-1] = ["-c", 'model_reasoning_effort="high"' if review else 'model_reasoning_effort="medium"']
+        effort = reasoning_effort or ("high" if review else "medium")
+        if effort not in {"low", "medium", "high"}:
+            raise ValueError("invalid reasoning effort")
+        argv[-1:-1] = ["-c", f'model_reasoning_effort="{effort}"']
         if review:
             # Review runs outside the project with supplied context only. Avoid
             # user-config MCP tools that could bypass the read-only sandbox.
             argv.insert(2, "--ignore-user-config")
+            argv = [arg for arg in argv if arg != "--dangerously-bypass-approvals-and-sandbox"]
             argv[-1:-1] = ["-c", 'sandbox_mode="read-only"']
+            if sessionless:
+                argv.insert(2, "--no-session-persistence")
         else:
             from .native import codex_settings
             argv[-1:-1] = codex_settings(workspace, directory / "config.json", config.provider,
@@ -372,22 +378,59 @@ def review_prompt(request):
             json.dumps(request) + "\n" + CONTINUE)
 
 
-def agent_call(kind, args, workspace: Path):
-    if os.environ.get("TINKERTOM_HELPER"):
-        raise ValueError("Helpers cannot recursively delegate or launch rubber ducks")
-    config = active_config(workspace)
-    review = kind == "rubber_duck"
-    if (review and not config.rubber_duck) or (not review and not config.delegate_coding):
-        raise ValueError(f"{kind} is disabled in project configuration")
+def rubber_duck_route(workspace, config=None):
+    """Return the single canonical route identity used by callers and caches."""
+    workspace = Path(workspace)
+    config = config or active_config(workspace)
     parent = os.environ.get("TINKERTOM_PROVIDER", config.provider)
     if parent not in {"codex", "claude"}:
         raise ValueError("Unknown parent provider")
-    provider = ("claude" if parent == "codex" else "codex") if review else parent
-    profile = config.rubber_duck_profile if review else None
-    model_name = provider + ("_duck_model" if review else "_worker_model")
-    if review and profile == "authorized_security":
-        model_name = provider + "_security_duck_model"
-    model = getattr(config, model_name)
+    provider = "claude" if parent == "codex" else "codex"
+    profile = config.rubber_duck_profile
+    if profile not in {"general", "authorized_security"}:
+        raise ValueError("Invalid rubber-duck profile")
+    model = getattr(config, provider + ("_security_duck_model" if profile == "authorized_security" else "_duck_model"))
+    return {"parent_provider": parent, "provider": provider, "model": model, "profile": profile}
+
+
+def authorized_security_refusal_fallback_route(workspace, config=None, primary=None):
+    """The private, low-effort route used only after a Claude policy refusal."""
+    workspace = Path(workspace)
+    config = config or active_config(workspace)
+    primary = primary or rubber_duck_route(workspace, config)
+    if (config.rubber_duck_profile != "authorized_security" or
+            primary.get("parent_provider") != "codex" or
+            primary.get("provider") != "claude"):
+        return None
+    return {"parent_provider": "codex", "provider": "codex",
+            "model": config.codex_security_duck_model,
+            "profile": "authorized_security", "reasoning_effort": "low"}
+
+
+def agent_call(kind, args, workspace: Path):
+    workspace = Path(workspace)
+    if os.environ.get("TINKERTOM_HELPER"):
+        raise ValueError("Helpers cannot recursively delegate or launch rubber ducks")
+    config = active_config(workspace)
+    internal_security_fallback = kind == "authorized_security_refusal_fallback"
+    review = kind == "rubber_duck" or internal_security_fallback
+    if (review and not config.rubber_duck) or (not review and not config.delegate_coding):
+        raise ValueError(f"{kind} is disabled in project configuration")
+    if internal_security_fallback:
+        if config.rubber_duck_profile != "authorized_security" or os.environ.get("TINKERTOM_PROVIDER", config.provider) != "codex":
+            raise ValueError("authorized security refusal fallback is unavailable")
+        route = authorized_security_refusal_fallback_route(workspace, config)
+    elif review:
+        route = rubber_duck_route(workspace, config)
+    else:
+        parent = os.environ.get("TINKERTOM_PROVIDER", config.provider)
+        if parent not in {"codex", "claude"}:
+            raise ValueError("Unknown parent provider")
+        provider = parent
+        profile = None
+        model = getattr(config, provider + "_worker_model")
+        route = {"parent_provider": parent, "provider": provider, "model": model, "profile": profile}
+    parent, provider, model, profile = (route[k] for k in ("parent_provider", "provider", "model", "profile"))
     specification = text_arg(args, "proposal" if review else "task", 32000)
     context = args.get("context", "")
     if type(args.get("force", False)) is not bool:
@@ -465,7 +508,7 @@ def agent_call(kind, args, workspace: Path):
             atomic_write(directory / "request.json", json.dumps(request, indent=2))
             atomic_write(directory / "config.json", json.dumps(child.to_dict()))
             previous = json.loads((directory / "state.json").read_text()) if (directory / "state.json").exists() else {}
-            state = {"session_id": previous.get("session_id"), "provider": provider, "profile": profile, "model": model,
+            state = {"session_id": None if internal_security_fallback else previous.get("session_id"), "provider": provider, "profile": profile, "model": model,
                      "requested_primary_provider": provider, "requested_primary_model": model,
                      "actual_provider": provider, "actual_model": model,
                      "next_run_at": previous.get("next_run_at", 0), "status": "pending", "pid": os.getpid(),
@@ -618,7 +661,9 @@ def agent_call(kind, args, workspace: Path):
                     prompt += "\n" + feedback
                     save(status="running")
                     git_before = git_snapshot(workspace) if not review else None
-                    outcome = run_process(helper_command(child, state.get("session_id"), review, directory, workspace),
+                    outcome = run_process(helper_command(child, None if internal_security_fallback else state.get("session_id"), review, directory, workspace,
+                                                         reasoning_effort=("low" if internal_security_fallback else None),
+                                                         sessionless=internal_security_fallback),
                         cwd=cwd, prompt=prompt, log_dir=log_dir, timeout=config.agent_timeout_seconds, env=env,
                         stopped=lambda: stop[0], provider=provider, on_session=lambda sid: save(session_id=sid))
                     git_after = git_snapshot(workspace) if git_before is not None else None

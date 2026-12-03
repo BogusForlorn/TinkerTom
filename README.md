@@ -59,6 +59,10 @@ tinkertom send TASK_ID "Also update the documentation"
 
 `--detach` belongs to `start`, not native mode. See [task chat and messaging](docs/chat.md).
 
+## Ecosystem radar
+
+The optional ecosystem radar makes bounded, explainable suggestions about public GitHub projects. It can suggest, justify, or challenge a candidate; a human performs triage and approval. See the [ecosystem radar guide](docs/ecosystem-radar.md) for setup, source/config schemas, review behavior, and dashboard operations.
+
 ## Installation
 
 ```sh
@@ -168,6 +172,8 @@ tinkertom read src/main.ts --start 40 --end 90
 tinkertom savings
 rtk gain
 ```
+
+The MCP `run` tool applies the same compact/output/log pipeline with a 1..900 second timeout. Use `long_test` for repository test or build suites expected to exceed that ceiling; it defaults to 3600 seconds and accepts 1..14400 seconds. Both tools preserve exact exit status, bounded previews, full logs and the managed publication guard.
 
 **Claude:** a per-invocation PreToolUse hook always checks Bash for publication/Git mutations; when `claude_hook` is enabled it also wraps supported simple calls. **Codex:** TinkerTom supplies the same PreToolUse guard through Codex's hook configuration through a nested `hooks.PreToolUse` matcher group (your own Codex PreToolUse hooks are preserved; no trust bypass is applied, so Codex may ask for a one-time review). Normal coding remains approval-free within the configured workspace, while commits, pushes, releases, publishes and deploys remain a user-only boundary. TinkerTom does not rewrite global provider configuration files; setup does install or update the TinkerTom-owned handover skill in each provider's skill directory. When publication is requested, TinkerTom provides exact terminal commands for the user to run manually. These are good-faith guards, not a sandbox: the hook can fail open (for example on a hook error, malformed payload or a command it cannot parse), scripts or other tools can bypass it, and an explicit URL push may not update local remote-tracking refs. After each worker attempt TinkerTom compares a Git snapshot (HEAD, index, refs, stash list; ordinary working-tree edits are ignored) and blocks on any change, but this only detects the change and does not undo it. Publication remains user-terminal only.
 

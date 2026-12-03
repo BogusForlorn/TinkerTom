@@ -67,6 +67,11 @@ TOOLS = [
          "command": {"type": "string"}, "max_bytes": {"type": "integer", "minimum": 256, "maximum": 64000, "default": 8000},
          "timeout": {"type": "number", "minimum": 1, "maximum": 900, "default": 900}, "raw": {"type": "boolean", "default": False}},
          "required": ["command"], "additionalProperties": False}},
+    {"name": "long_test", "description": "Run a long-running shell test or build with the same RTK, local Headroom, deduplication, bounded output, saved logs and exit-status preservation as run; use for suites expected to exceed run's 900-second ceiling.",
+     "inputSchema": {"type": "object", "properties": {
+         "command": {"type": "string"}, "max_bytes": {"type": "integer", "minimum": 256, "maximum": 64000, "default": 8000},
+         "timeout": {"type": "number", "minimum": 1, "maximum": 14400, "default": 3600}, "raw": {"type": "boolean", "default": False}},
+         "required": ["command"], "additionalProperties": False}},
     {"name": "read", "description": "Read a selected file range (default 100 lines) or one Python symbol. Prefer narrow reads to whole files.",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "start": {"type": "integer", "minimum": 1},
          "end": {"type": "integer", "minimum": 1}, "symbol": {"type": "string"}}, "required": ["path"], "additionalProperties": False}},
@@ -97,13 +102,26 @@ TOOLS = [
          "ttl_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
          "checkpoint": {"type": "string"}, "bead_id": {"type": "string"}, "notes": {"type": "string", "maxLength": 16000}},
          "required": ["action"], "additionalProperties": False}},
+    {"name": "ecosystem_radar", "description": "Advisory ecosystem discovery and review only; explicit delivery is separate and no automatic integration occurs.",
+     "inputSchema": {"type":"object", "properties": {
+         "action": {"type":"string", "enum":["status","register","scan","discover","assess","review","list"]},
+         "annotations": {"type":"object", "additionalProperties": True},
+         "github_id": {"type":"integer", "minimum":1}, "limit":{"type":"integer","minimum":1,"maximum":30}, "force":{"type":"boolean"}},
+         "required":["action"], "additionalProperties":False}},
+    {"name": "ecosystem_advisories", "description": "Coordinator-only inbox for explicit untrusted ecosystem advisories.",
+     "inputSchema": {"type":"object", "properties": {
+         "action": {"type":"string", "enum":["list","read","acknowledge"]},
+         "advisory_id": {"type":"string", "pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}},
+         "required":["action"], "additionalProperties":False}},
 ]
 
 
 def call(name: str, args: dict, workspace: Path) -> tuple[str, bool]:
+    if not isinstance(args, dict):
+        raise ValueError("tool arguments must be an object")
     provider = os.environ.get("TINKERTOM_PROVIDER")
     marker = active_marker(workspace, provider)
-    if marker and (name == "code_worker" or (name == "beads" and args.get("action") not in {"ready", "list", "show", "recall"})):
+    if marker and (name in {"ecosystem_radar"} and args.get("action") not in {"status", "list"} or name == "ecosystem_advisories" and args.get("action") == "acknowledge" or name == "code_worker" or (name == "beads" and args.get("action") not in {"ready", "list", "show", "recall"})):
         raise ValueError("Current provider has an active handover; mutation is temporarily unavailable")
     if name not in {tool["name"] for tool in available_tools(workspace)}:
         raise ValueError(f"Tool is unavailable in this role/configuration: {name}")
@@ -115,10 +133,26 @@ def call(name: str, args: dict, workspace: Path) -> tuple[str, bool]:
     if name == "beads":
         from .beads import beads_call
         return beads_call(workspace, args)
-    if name == "run":
-        limit, timeout = args.get("max_bytes", 8000), args.get("timeout", 900)
-        if type(limit) is not int or not 256 <= limit <= 64000 or type(timeout) not in (int, float) or not 1 <= timeout <= 900:
-            raise ValueError("max_bytes must be 256..64000; timeout must be 1..900 seconds")
+    if name == "ecosystem_radar":
+        from .ecosystem_service import ecosystem_call
+        return ecosystem_call(workspace, args)
+    if name == "ecosystem_advisories":
+        from .ecosystem_delivery import advisory_inbox
+        if not isinstance(args, dict) or args.get("action") not in {"list", "read", "acknowledge"}:
+            raise ValueError("action is required and must be one of list, read, acknowledge")
+        allowed = {"action"} | ({"advisory_id"} if args.get("action") in {"read", "acknowledge"} else set())
+        if set(args) - allowed: raise ValueError("unexpected advisory argument")
+        if args["action"] in {"read", "acknowledge"} and "advisory_id" not in args: raise ValueError("advisory_id is required")
+        from .ecosystem import RadarStore, radar_home
+        result = advisory_inbox(RadarStore(radar_home()), workspace, args["action"], args.get("advisory_id"))
+        return json.dumps(result, sort_keys=True), False
+    if name in {"run", "long_test"}:
+        timeout_max, timeout_default = (900, 900) if name == "run" else (14400, 3600)
+        limit, timeout = args.get("max_bytes", 8000), args.get("timeout", timeout_default)
+        if type(limit) is not int or not 256 <= limit <= 64000:
+            raise ValueError("max_bytes must be 256..64000")
+        if type(timeout) not in (int, float) or isinstance(timeout, bool) or not 1 <= timeout <= timeout_max:
+            raise ValueError(f"{name} timeout must be 1..{timeout_max} seconds")
         if not isinstance(args.get("command"), str) or not args["command"].strip():
             raise ValueError("command must be nonempty")
         if type(args.get("raw", False)) is not bool:
@@ -167,6 +201,9 @@ def available_tools(workspace):
         disabled.add("rubber_duck")
     if not config.delegate_coding or os.environ.get("TINKERTOM_HELPER"):
         disabled.add("code_worker")
+    if os.environ.get("TINKERTOM_HELPER"):
+        disabled.add("ecosystem_radar")
+        disabled.add("ecosystem_advisories")
     return [tool for tool in TOOLS if tool["name"] not in disabled]
 
 

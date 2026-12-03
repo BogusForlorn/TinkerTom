@@ -56,7 +56,7 @@ class HandoverTests(unittest.TestCase):
             self.assertEqual(handover_context(workspace, "claude"), "")
 
     def test_provider_derivation_and_opposite_provider_takeover(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TINKERTOM_PROVIDER": "codex"}):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TINKERTOM_PROVIDER": "codex", "TINKERTOM_RADAR_HOME": str(Path(directory) / "radar")}):
             workspace = Path(directory)
             with patch("tinkertom.agents.active_config", return_value=no_beads_config()):
                 result, error = handover_call(workspace, {"action": "begin"})
@@ -158,10 +158,43 @@ class HandoverTests(unittest.TestCase):
             with patch("tinkertom.beads.beads_call", return_value=("[]", False)):
                 self.assertEqual(call("beads", {"action": "list"}, workspace)[0], "[]")
 
+    def test_active_handover_allows_ecosystem_reads_and_blocks_mutations_before_dispatch(self):
+        from tinkertom.handover import begin
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TINKERTOM_PROVIDER": "codex", "TINKERTOM_RADAR_HOME": str(Path(directory) / "radar")}):
+            workspace = Path(directory)
+            config = no_beads_config()
+            with patch("tinkertom.agents.active_config", return_value=config):
+                begin(workspace, {})
+            with patch("tinkertom.ecosystem_service.ecosystem_call", return_value=("read", False)) as radar:
+                self.assertEqual(call("ecosystem_radar", {"action": "status"}, workspace), ("read", False))
+                self.assertEqual(call("ecosystem_radar", {"action": "list"}, workspace), ("read", False))
+                self.assertEqual(radar.call_count, 2)
+            with patch("tinkertom.ecosystem_service.ecosystem_call") as radar:
+                for action in ("register", "scan", "discover", "assess", "review"):
+                    with self.subTest(action=action), self.assertRaisesRegex(ValueError, "active handover"):
+                        call("ecosystem_radar", {"action": action, **({"github_id": 1} if action in {"assess", "review"} else {})}, workspace)
+                radar.assert_not_called()
+            with patch("tinkertom.ecosystem_delivery.advisory_inbox") as inbox:
+                inbox.return_value = {"advisories": []}
+                self.assertEqual(call("ecosystem_advisories", {"action": "list"}, workspace)[1], False)
+                self.assertEqual(call("ecosystem_advisories", {"action": "read", "advisory_id": "adv-x"}, workspace)[1], False)
+                self.assertEqual(inbox.call_count, 2)
+                inbox.reset_mock()
+                with self.assertRaisesRegex(ValueError, "active handover"):
+                    call("ecosystem_advisories", {"action": "acknowledge", "advisory_id": "adv-x"}, workspace)
+                inbox.assert_not_called()
+
     def test_helper_excludes_handover_even_when_other_config_allows_it(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TINKERTOM_HELPER": "1"}):
             names = {tool["name"] for tool in available_tools(Path(directory))}
         self.assertNotIn("handover", names)
+
+    def test_helper_ecosystem_call_is_unavailable_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TINKERTOM_HELPER": "1"}), \
+                patch("tinkertom.ecosystem_service.ecosystem_call") as radar:
+            with self.assertRaisesRegex(ValueError, "Tool is unavailable"):
+                call("ecosystem_radar", {"action": "status"}, Path(directory))
+            radar.assert_not_called()
 
     def test_beads_disabled_allows_checkpoint_only_and_rejects_bead_id(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TINKERTOM_PROVIDER": "codex"}):
