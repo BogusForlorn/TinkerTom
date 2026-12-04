@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from tinkertom.ecosystem import RadarStore, _hash, collect_manifest
+from tinkertom.ecosystem import (RadarStore, _hash, collect_manifest, deterministic_match,
+                                  review_currency_key, semantic_manifest_digest)
 from tinkertom.ecosystem_safety import scan
-from tinkertom.ecosystem_review import _candidate_view, _policy_refusal, deep_review
+from tinkertom.ecosystem_review import _candidate_view, _policy_refusal, _strict_report, deep_review
 
 
 class EcosystemReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -41,6 +42,78 @@ class EcosystemReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["id"], second["id"]); call.assert_awaited_once()
         self.assertEqual(first["prompt_schema"], "ecosystem-deep-review-v2")
         self.assertNotIn("safe evidence", first["report"]); self.assertIsNotNone(first["raw_response_hash"])
+        assessment = self.store.get_assessment(1, semantic_manifest_digest(self.store.get_manifest(self.pid)), self.store.get_candidate(1)["evidence_digest"])["data"]
+        expected = review_currency_key(assessment, semantic_manifest_digest(self.store.get_manifest(self.pid)), self.store.get_candidate(1)["evidence_digest"], {"ruleset_version": "ecosystem-safety-v1", "report_digest": ""})
+        self.assertEqual(first["assessment_key"], expected)
+
+    async def test_review_uses_current_persisted_assessment_without_overwriting_it(self):
+        manifest_digest = semantic_manifest_digest(self.store.get_manifest(self.pid))
+        evidence_digest = self.store.get_candidate(1)["evidence_digest"]
+        persisted = deterministic_match(self.store.get_manifest(self.pid),
+                                        self.store.get_candidate(1)["stable_metadata"], {})
+        persisted["relevance_score"] = 0.9876
+        persisted["matched_terms"] = ["persisted-distinguishable"]
+        self.store.save_assessment(1, manifest_digest, evidence_digest, persisted)
+        with patch("tinkertom.ecosystem_review.agents.agent_call", new=AsyncMock(return_value=(self.response(), False))):
+            row = await deep_review(self.store, self.pid, 1, force=True)
+        current = self.store.get_assessment(1, manifest_digest, evidence_digest)
+        expected = review_currency_key(persisted, manifest_digest, evidence_digest,
+                                       {"ruleset_version": "ecosystem-safety-v1", "report_digest": ""})
+        self.assertEqual(current["data"], persisted)
+        self.assertEqual(row["assessment_key"], expected)
+
+    def test_review_currency_key_ignores_route_metadata_and_changes_on_identity_inputs(self):
+        assessment = {"matcher_version": "3", "matched_terms": ["go"]}
+        digest = "a" * 64
+        identity = {"ruleset_version": "ecosystem-safety-v1", "report_digest": ""}
+        key = review_currency_key(assessment, digest, "", identity)
+        self.assertEqual(key, review_currency_key(assessment, digest, "", identity))
+        for changed in (
+            {**assessment, "matched_terms": ["ai"]},
+            {**assessment, "prompt": "changed"},
+        ):
+            self.assertNotEqual(key, review_currency_key(changed, digest, "", identity))
+        self.assertNotEqual(key, review_currency_key(assessment, "b" * 64, "", identity))
+        self.assertNotEqual(key, review_currency_key(assessment, digest, "c" * 64, identity))
+        self.assertNotEqual(key, review_currency_key(assessment, digest, "", {"ruleset_version": "ecosystem-safety-v2", "report_digest": ""}))
+        self.assertNotEqual(key, review_currency_key(assessment, digest, "", {"ruleset_version": "ecosystem-safety-v1", "report_digest": "d" * 64}))
+        with self.assertRaises(ValueError): review_currency_key(assessment, "manifest", "", identity)
+
+    def test_report_parser_accepts_bare_or_exact_json_fence(self):
+        report = {"verdict": "trial", "confidence": "medium", "summary": "ok",
+                  "benefits": [], "risks": [], "required_checks": [], "scope_boundaries": []}
+        self.assertEqual(_strict_report(json.dumps(report)), report)
+        self.assertEqual(_strict_report("```json\n" + json.dumps(report) + "\n```"), report)
+        self.assertIsNone(_strict_report("commentary\n" + json.dumps(report)))
+        self.assertIsNone(_strict_report("```json\n" + json.dumps(report) + "\n```\n```json\n{}\n```"))
+        self.assertIsNone(_strict_report("```python\n" + json.dumps(report) + "\n```"))
+        duplicate = '{"verdict":"trial","confidence":"medium","summary":"ok","benefits":[],"risks":[],"required_checks":[],"scope_boundaries":[],"verdict":"watch"}'
+        self.assertIsNone(_strict_report(duplicate))
+        self.assertIsNone(_strict_report("```json\n" + duplicate + "\n```"))
+        audit_duplicate = duplicate.replace('"verdict":"watch"', '"schema":"s","verdict":"watch"')
+        self.assertIsNone(_strict_report(audit_duplicate, {"schema": "s"}))
+
+    async def test_live_report_parser_accepts_only_matching_audit_echoes(self):
+        audit = {"schema": "ecosystem-deep-review-v2", "candidate_id": 1,
+                 "manifest_digest": "m", "evidence_digest": "e", "nonce": "n"}
+        base = {"verdict": "trial", "confidence": "medium", "summary": "ok",
+                "benefits": [], "risks": [], "required_checks": [], "scope_boundaries": []}
+        async def helper(*args):
+            request = json.loads(args[1]["proposal"].split("\n", 1)[1])
+            value = {**base, **{key: request[key] for key in audit}}
+            return {"status": "reviewed", "report": "```json\n" + json.dumps(value) + "\n```"}
+        with patch("tinkertom.ecosystem_review.agents.agent_call", new=helper):
+            row = await deep_review(self.store, self.pid, 1, force=True)
+        self.assertEqual(row["status"], "reviewed")
+
+        for extra in ({"nonce": "wrong"}, {"unexpected": "value"}):
+            async def invalid_helper(*args, extra=extra):
+                request = json.loads(args[1]["proposal"].split("\n", 1)[1])
+                value = {**base, **{key: request[key] for key in audit}, **extra}
+                return {"status": "reviewed", "report": json.dumps(value)}
+            with self.subTest(extra=extra), patch("tinkertom.ecosystem_review.agents.agent_call", new=invalid_helper):
+                row = await deep_review(self.store, self.pid, 1, force=True)
+            self.assertEqual((row["status"], row["error"]), ("error", "malformed_helper_output"))
 
     async def test_authorized_refusal_fallback_is_once_with_identical_sanitized_inputs(self):
         (self.project / "tinkertom.toml").write_text('rubber_duck_profile="authorized_security"\n')

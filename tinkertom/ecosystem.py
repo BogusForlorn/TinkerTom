@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import secrets
+import unicodedata
 from urllib.parse import quote, urlparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -16,7 +17,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 SCHEMA_VERSION = 7
-MATCHER_VERSION = "1"
+MATCHER_VERSION = "3"
+REVIEW_PROMPT_SCHEMA = "ecosystem-deep-review-v2"
+REVIEW_CURRENCY_VERSION = "1"
 MAX_FILE = 256 * 1024
 MAX_STRING = 160
 MAX_ITEMS = 128
@@ -30,13 +33,13 @@ _PLATFORM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$")
 _LICENSE = re.compile(r"^[A-Za-z0-9.+()-]+(?:\s+(?:AND|OR|WITH)\s+[A-Za-z0-9.+()-]+)*$")
 _DEFAULT_BRANCH = re.compile(r"^[A-Za-z0-9._/-]{1,120}$")
 _DESCRIPTION_UNSAFE = re.compile(
-    r"(?:https?://|www\.|\b(?:[a-z][a-z0-9+.-]*):[^\s]*|<[^>]*>|\b(?:password|passwd|secret|token|api[_ -]?key|credential)\b\s*[:=]|\bbearer\s+\S+)",
+    r"(?:\b(?:https?|ftp|ssh|git|file|mailto|data|javascript|urn):\S+|https?://|www\.|\b[a-z0-9.-]+\.(?:com|org|net|io|dev|ai)(?:/\S*)?|<[^>]*>|\b(?:password|passwd|secret|token|api[_ -]?key|credential)\b\s*[:=]|\bbearer\s+\S+)",
     re.IGNORECASE,
 )
 _EVIDENCE_DIGEST = re.compile(r"^(?:[0-9a-f]{64})?$")
 _CANDIDATE_STATES = {"new", "discovered", "reviewing", "accepted", "rejected", "dismissed"}
-_VERSION_CONSTRAINT = re.compile(r"^(?=.*\d)[0-9A-Za-z.*+<>=!~^|(),\s-]{1,80}$")
-_VERSION_PART = re.compile(r"^(?:~=|===|==|!=|<=|>=|<|>|\^|~)?\s*(?:\d+(?:\.\d+)*(?:[A-Za-z][A-Za-z0-9.-]*)?|\*)$")
+_VERSION_CONSTRAINT = re.compile(r"^[0-9A-Za-z.*+<>=!~^|(),\s-]{1,80}$")
+_VERSION_PART = re.compile(r"^(?:~=|===|==|!=|<=|>=|<|>|\^|~)?\s*(?:\*|\d+(?:\.(?:\d+|\*))*(?:(?:[.-]?)(?:a|b|rc|alpha|beta|pre|preview|dev|post|rev|r)\d*)?(?:\+(?:[0-9A-Za-z]+(?:[-_.][0-9A-Za-z]+)*))?)$", re.IGNORECASE)
 _SEMVER = re.compile(r"^(?:[~^<>=*]|\d|[xX])[^\s]{0,47}(?:\s+[^\s]{1,48})*$")
 _NPM_CONSTRAINT = re.compile(r"^(?:workspace:)?(?:[~^<>=*]|\d|[xX])[^\s]{0,47}(?:\s+[^\s]{1,48})*$")
 _GO_MOD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]*(?:/[A-Za-z0-9][A-Za-z0-9._~-]*){0,15}$")
@@ -51,7 +54,7 @@ _MARKER_RE = re.compile(r"^[0-9a-f]{64}$")
 def _instruction_path_allowed(path):
     p = path.strip("/").casefold()
     base = p.rsplit("/", 1)[-1]
-    return (base in {"agents.md", "claude.md", "gemini.md", "skill.md"} or p == ".github/copilot-instructions.md" or p.startswith(".github/instructions/") or p.startswith(".cursor/rules/") or p == ".cursorrules" or p.startswith(".claude/") or p in {".windsurfrules", ".clinerules", ".mcp.json", ".vscode/settings.json"})
+    return (base in {"agent.md", "agents.md", "agents.override.md", "claude.md", "gemini.md", "skill.md", "conventions.md"} or base.startswith(".aider") or p == ".github/copilot-instructions.md" or p.startswith(".github/instructions/") or p.startswith(".github/prompts/") or p.startswith(".github/chatmodes/") or p.startswith(".github/agents/") or p.startswith(".cursor/rules/") or p == ".cursor/mcp.json" or p == ".cursorrules" or p.startswith(".claude/") or p == ".windsurfrules" or p.startswith(".windsurf/rules/") or p == ".clinerules" or p.startswith(".roo/") or p.startswith(".kiro/steering/") or p.startswith(".amazonq/rules/") or p.startswith(".junie/") or p.startswith(".codex/") or p.startswith(".continue/") or p == ".goosehints" or p.startswith(".goose/") or p == "opencode.json" or p.startswith(".opencode/") or p in {".mcp.json", ".vscode/settings.json", ".vscode/mcp.json", ".gemini/settings.json"})
 
 class EvidenceQuotaExceeded(ValueError):
     """The requested evidence would exceed an explicitly configured quota."""
@@ -75,7 +78,7 @@ def _json(value: Any) -> str: return json.dumps(value, ensure_ascii=True, sort_k
 def _hash(value: bytes) -> str: return hashlib.sha256(value).hexdigest()
 
 def _safe_text(value: Any, limit: int = MAX_STRING) -> str | None:
-    if not isinstance(value, str) or "\x00" in value or any(ord(c) < 32 for c in value): return None
+    if not isinstance(value, str) or _unsafe_text_controls(value): return None
     value = " ".join(value.split())
     return value[:limit] or None
 
@@ -105,9 +108,14 @@ def _stable_list(value: Any, pattern: re.Pattern, *, lowercase: bool = False) ->
 def _valid_description(value: Any) -> bool:
     if not isinstance(value, str) or not value.strip() or len(value) > MAX_STRING:
         return False
-    if "\n" in value or "\r" in value or _DESCRIPTION_UNSAFE.search(value):
+    if _unsafe_text_controls(value) or _DESCRIPTION_UNSAFE.search(value):
         return False
-    return all(ord(char) >= 32 for char in value)
+    return True
+
+_BIDI_CONTROLS = frozenset(chr(code) for code in (0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069, 0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F))
+
+def _unsafe_text_controls(value: str) -> bool:
+    return any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F or char in _BIDI_CONTROLS or unicodedata.category(char) == "Cf" for char in value)
 
 
 def _valid_default_branch(value: Any) -> bool:
@@ -401,7 +409,7 @@ class RadarStore:
             raise ValueError("candidate must be explicitly public")
         cid = int(cid)
         canonical_url = f"https://github.com/{owner}/{name}"
-        stable_keys = {"description", "topics", "languages", "platforms", "license", "archived", "fork", "default_branch"}
+        stable_keys = {"description", "topics", "languages", "platforms", "license", "archived", "fork", "default_branch", "size_kb"}
         stable = {"github_id": cid, "owner": owner, "name": name, "canonical_url": canonical_url}
         for key in stable_keys:
             if key == "topics":
@@ -428,6 +436,10 @@ class RadarStore:
                 value = candidate.get(key)
                 if _valid_description(value):
                     stable[key] = " ".join(value.split())[:MAX_STRING]
+            elif key == "size_kb":
+                value = candidate.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2_147_483_647:
+                    stable[key] = value
             elif isinstance(candidate.get(key), bool):
                 stable[key] = candidate[key]
         evidence_digest = candidate.get("evidence_digest", "")
@@ -1146,22 +1158,76 @@ def build_sbom(manifest):
         if key not in seen: seen.add(key); unique.append(component)
     return {"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":unique}
 
-def _tokens(value): return set(re.findall(r"[a-z0-9][a-z0-9_.+#-]{1,40}",str(value).lower()))
+def _tokens(value):
+    raw = set(re.findall(r"[a-z0-9][a-z0-9_.+#/-]{0,40}", str(value).lower()))
+    return raw | {part for token in raw for part in re.split(r"[-_]", token) if part}
+_MATCH_STOPWORDS = frozenset("a an and application are build for from in of on or project the to tool tools use with".split())
+
+def _meaningful_tokens(value):
+    return {token for token in _tokens(value) if token not in _MATCH_STOPWORDS}
+
+def _normalized_phrase(value):
+    if not isinstance(value, str): return ""
+    return " ".join(re.sub(r"[-_]", " ", value.casefold()).split())
+
+def _deliberate_exclusion_data(values):
+    phrases = []
+    for value in values if isinstance(values, list) else [values]:
+        phrase = _normalized_phrase(value)
+        if phrase and phrase not in phrases and _meaningful_tokens(phrase): phrases.append(phrase)
+    return phrases
+_LANGUAGE_ALIASES = {"py": "python", "python3": "python", "js": "javascript", "node": "javascript", "nodejs": "javascript", "ts": "typescript", "golang": "go", "rs": "rust", "csharp": "c#", "cs": "c#", "cplusplus": "c++", "cpp": "c++"}
+_LANGUAGE_FAMILIES = {"r", "c", "python", "javascript", "typescript", "rust", "go", "java", "kotlin", "c#", "c++", "ruby", "php", "swift", "scala", "elixir", "dart", "shell"}
+
+def _normalized_languages(*values):
+    out = []
+    for value in values:
+        items = value if isinstance(value, list) else [value]
+        for item in items[:MAX_ITEMS]:
+            if not isinstance(item, str): continue
+            item = " ".join(item.split()).strip().casefold()
+            if not item or not _LANGUAGE.fullmatch(item): continue
+            item = _LANGUAGE_ALIASES.get(item, item)
+            if item not in out: out.append(item)
+    return sorted(out)
+
+def _project_languages(manifest):
+    detected = manifest.get("detected", {}) if isinstance(manifest, dict) else {}
+    languages = list(semantic_manifest_view(manifest).get("families", []))
+    explicit = detected.get("families", []) if isinstance(detected, dict) else []
+    if isinstance(explicit, list):
+        languages.extend(value for value in explicit[:MAX_ITEMS] if isinstance(value, str) and _LANGUAGE_ALIASES.get(value.casefold(), value.casefold()) in _LANGUAGE_FAMILIES)
+    for dependency in detected.get("dependencies", []) if isinstance(detected, dict) else []:
+        if isinstance(dependency, dict) and dependency.get("ecosystem") in {"python", "javascript", "rust", "go"}: languages.append(dependency["ecosystem"])
+    return _normalized_languages(languages)
+
 def deterministic_match(manifest,candidate,evidence_summary=None):
     a=manifest.get("annotations",{})
-    terms=_tokens([a.get("purpose",""),a.get("interests",[]),manifest.get("detected",{}).get("dependencies",[])])
+    terms=_meaningful_tokens([a.get("purpose",""),a.get("interests",[]),manifest.get("detected",{}).get("dependencies",[])])
     ct=_tokens([candidate.get("name",""),candidate.get("description",""),candidate.get("topics",[]),candidate.get("language",""),candidate.get("platforms",[])])
     if isinstance(evidence_summary, dict):
         ct |= _tokens([evidence_summary.get("topics",[]), evidence_summary.get("languages",[]), evidence_summary.get("platforms",[])])
-    matched=sorted(terms&ct)
-    ignored=_tokens(a.get("ignored_categories",[])+a.get("deliberate_exclusions",[]))
-    suppressed=sorted(ignored&ct)
+    matched=sorted((terms&ct) - _MATCH_STOPWORDS)
+    deliberate=_deliberate_exclusion_data(a.get("deliberate_exclusions",[]))
+    ignored=_meaningful_tokens(a.get("ignored_categories",[])) | {phrase for phrase in deliberate if len(_meaningful_tokens(phrase)) == 1}
+    candidate_text=_normalized_phrase(" ".join(str(value) for value in [candidate.get("name",""), candidate.get("description",""), candidate.get("topics",[]), candidate.get("language",""), candidate.get("platforms",[])]))
+    candidate_meaningful=_meaningful_tokens(candidate_text)
+    suppressed=sorted(ignored & candidate_meaningful)
+    for phrase in deliberate:
+        phrase_tokens=_meaningful_tokens(phrase)
+        phrase_present = re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", candidate_text) is not None
+        if phrase_present or len(phrase_tokens & candidate_meaningful) >= 2: suppressed.append(phrase)
+    suppressed=sorted(set(suppressed))
     wanted = {value.lower() for value in _strings(a.get("supported_platforms"))}
     got = {value.lower() for value in _strings(candidate.get("platforms"))}
     platform_conflict = bool(wanted and got and wanted.isdisjoint(got))
+    project_languages = _project_languages(manifest)
+    candidate_languages = _normalized_languages(candidate.get("language"), candidate.get("languages"))
+    language_overlap = sorted(set(project_languages) & set(candidate_languages))
+    language_mismatch = bool(project_languages and candidate_languages and not language_overlap)
     unknown_platform = not wanted or not got
     unknown_license = not _safe_text(candidate.get("license"))
-    license_conflict = bool(not unknown_license and _tokens(candidate.get("license")) & ignored)
+    license_conflict = bool(not unknown_license and _meaningful_tokens(candidate.get("license")) & ignored)
     conflicts = sorted(set(suppressed) | ({"platform"} if platform_conflict else set()) | ({"license"} if license_conflict else set()))
     missing = (["license"] if unknown_license else []) + (["platform"] if unknown_platform else [])
     score = min(1.0, len(matched) / max(3, len(terms))) if terms else 0.0
@@ -1175,6 +1241,8 @@ def deterministic_match(manifest,candidate,evidence_summary=None):
         reasons.append("platform context is incomplete")
     if unknown_license:
         reasons.append("license context is missing")
+    if language_mismatch:
+        reasons.append("candidate languages differ; consider a separate service/CLI boundary or architecture-only inspiration")
     suppression_reasons = []
     if suppressed:
         suppression_reasons.append("ignored category or deliberate exclusion")
@@ -1182,7 +1250,9 @@ def deterministic_match(manifest,candidate,evidence_summary=None):
         suppression_reasons.append("platform conflict")
     if license_conflict:
         suppression_reasons.append("license exclusion collision")
-    return {"matcher_version": MATCHER_VERSION, "relevance_score": 0.0 if blocked else round(score, 4), "matched_terms": matched, "likely_benefits": matched[:8], "likely_risks": conflicts + missing, "reasons": reasons, "overlap": matched, "conflicts": conflicts, "missing_context": missing, "platform_flags": ["conflict"] if platform_conflict else (["unknown"] if unknown_platform else sorted(got)), "license_flags": ["conflict"] if license_conflict else (["unknown"] if unknown_license else [_safe_text(candidate.get("license")).lower()]), "confidence": "high" if matched and not (missing or blocked) else "medium" if matched else "low", "suppressed": bool(suppressed), "suppression_reasons": suppression_reasons}
+    language_flags = ["gap"] if language_mismatch else ["compatible"] if language_overlap else ["unknown"]
+    integration_guidance = ["separate service/CLI boundary or architecture-only inspiration"] if language_mismatch else []
+    return {"matcher_version": MATCHER_VERSION, "relevance_score": 0.0 if blocked else round(score, 4), "matched_terms": matched, "likely_benefits": matched[:8], "likely_risks": conflicts + (["language_integration"] if language_mismatch else []) + missing, "reasons": reasons, "overlap": matched, "conflicts": conflicts, "missing_context": missing, "platform_flags": ["conflict"] if platform_conflict else (["unknown"] if unknown_platform else sorted(got)), "license_flags": ["conflict"] if license_conflict else (["unknown"] if unknown_license else [_safe_text(candidate.get("license")).lower()]), "language_flags": language_flags, "project_languages": project_languages, "candidate_languages": candidate_languages, "language_overlap": language_overlap, "integration_guidance": integration_guidance, "confidence": "high" if matched and not (missing or blocked) else "medium" if matched else "low", "suppressed": bool(suppressed), "suppression_reasons": suppression_reasons}
 
 def assessment_cache_key(github_id, manifest_digest=None, evidence_digest=None):
     # Keep the historical two-argument formatter readable for old persisted
@@ -1192,3 +1262,26 @@ def assessment_cache_key(github_id, manifest_digest=None, evidence_digest=None):
     if isinstance(github_id, bool) or not isinstance(github_id, int) or github_id <= 0:
         raise ValueError("candidate identity must be positive")
     return f"{MATCHER_VERSION}:{github_id}:{manifest_digest}:{evidence_digest}"
+
+def review_currency_key(assessment, manifest_digest, evidence_digest, safety_identity, prompt_schema=REVIEW_PROMPT_SCHEMA):
+    """Return the route- and time-independent identity of a review assessment."""
+    if not isinstance(assessment, dict) or len(assessment) > MAX_ITEMS:
+        raise ValueError("assessment must be a bounded object")
+    if not isinstance(manifest_digest, str) or not _SHA256.fullmatch(manifest_digest):
+        raise ValueError("invalid manifest digest")
+    if not isinstance(evidence_digest, str) or not _EVIDENCE_DIGEST.fullmatch(evidence_digest):
+        raise ValueError("invalid evidence digest")
+    if not isinstance(prompt_schema, str) or not prompt_schema or len(prompt_schema) > 128:
+        raise ValueError("invalid prompt schema")
+    if not isinstance(safety_identity, dict) or set(safety_identity) != {"ruleset_version", "report_digest"}:
+        raise ValueError("invalid safety identity")
+    ruleset = safety_identity["ruleset_version"]
+    report_digest = safety_identity["report_digest"]
+    if not isinstance(ruleset, str) or not ruleset or len(ruleset) > 128:
+        raise ValueError("invalid safety ruleset")
+    if not isinstance(report_digest, str) or not (report_digest == "" or _SHA256.fullmatch(report_digest)):
+        raise ValueError("invalid safety report digest")
+    payload = {"assessment": assessment, "evidence_digest": evidence_digest,
+               "manifest_digest": manifest_digest, "matcher_version": MATCHER_VERSION,
+               "prompt_schema": prompt_schema, "safety": {"report_digest": report_digest, "ruleset_version": ruleset}}
+    return f"review-currency-v{REVIEW_CURRENCY_VERSION}:{_hash(_json(payload).encode())}"

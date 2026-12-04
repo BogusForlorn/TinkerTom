@@ -9,10 +9,40 @@ from pathlib import Path
 
 from tinkertom.ecosystem import (RadarStore, assessment_cache_key,
     build_sbom, collect_manifest, deterministic_match, radar_home,
-    semantic_manifest_digest)
+    semantic_manifest_digest, _safe_text, _valid_description,
+    _valid_version_constraint, _instruction_path_allowed)
 
 
 class EcosystemTests(unittest.TestCase):
+    def test_text_description_and_version_input_bounds(self):
+        for value in ("MCP server: pentest tools",):
+            self.assertTrue(_valid_description(value))
+        for value in ("https://example.test/tools", "token=secret"):
+            self.assertFalse(_valid_description(value))
+        for value in ("\u0085", "\u202e", "\u2066", "\u200b", "\ufeff"):
+            self.assertIsNone(_safe_text("safe" + value))
+            self.assertFalse(_valid_description("safe" + value))
+        self.assertEqual(
+            [True, True, True, True],
+            [_valid_version_constraint(value) for value in ("*", "==2.*", "!=1.5.*", "2.3.0+cu121")],
+        )
+        self.assertFalse(_valid_version_constraint("https://example.test"))
+        self.assertEqual(
+            [True, True, True, True],
+            [_valid_version_constraint(value) for value in ("1.0rc1", ">=2.0a1", "1.0.dev0", "1.0.post1")],
+        )
+        self.assertEqual(
+            [False, False, False],
+            [_valid_version_constraint(value) for value in ("https://example.test/x", "../1.0", ">=>>2.0")],
+        )
+
+    def test_instruction_surface_allowlist(self):
+        allowed = ("AGENTS.override.md", ".codex/rules.md", ".continue/config.yaml",
+                   ".aider.conf.yml", ".goosehints", ".goose/config", "opencode.json",
+                   ".opencode/config.json", "CONVENTIONS.md")
+        self.assertTrue(all(_instruction_path_allowed(path) for path in allowed))
+        self.assertFalse(_instruction_path_allowed("README.md"))
+
     def _manifest(self, constraint="1.2.3"):
         return {"generated_at": "2024-01-01T00:00:00Z", "project": {"name": "demo"},
                 "annotations": {}, "detected": {"dependencies": [
@@ -117,8 +147,8 @@ class EcosystemTests(unittest.TestCase):
                                      ("candidate_id", "evidence_digest", "ruleset_version"))
                 store.save_assessment(1, "m", "e", {"latest": True})
                 with store._connect() as migrated:
-                    self.assertEqual(migrated.execute("SELECT COUNT(*) FROM assessments").fetchone()[0], 1)
-                    self.assertEqual(json.loads(migrated.execute("SELECT data FROM assessments").fetchone()[0])["latest"], True)
+                    self.assertEqual(migrated.execute("SELECT COUNT(*) FROM assessments").fetchone()[0], 2)
+                    self.assertEqual(json.loads(migrated.execute("SELECT data FROM assessments WHERE matcher_version='3'").fetchone()[0])["latest"], True)
                 self.assertEqual(len(store.list_projects()), 1); self.assertEqual(len(store.list_reviews(reconcile=False)), 1); self.assertEqual(len(store.list_deliveries()), 1)
 
     def test_schema_v6_to_v7_preserves_data_and_adds_scheduler_state(self):
@@ -249,7 +279,7 @@ class EcosystemTests(unittest.TestCase):
             self.assertIn("license", result["missing_context"])
             candidate["stars"] = 999999
             self.assertEqual(result["relevance_score"], deterministic_match({"annotations":{"interests":["python"]}, "detected":{}}, candidate)["relevance_score"])
-            self.assertEqual(assessment_cache_key("a","b"), "1:a:b")
+            self.assertEqual(assessment_cache_key("a","b"), "3:a:b")
 
     def test_ecosystem_specific_parsers_and_config_allowlist(self):
         with tempfile.TemporaryDirectory() as t:
@@ -442,6 +472,41 @@ class EcosystemTests(unittest.TestCase):
         self.assertNotIn("platform", result["conflicts"])
         self.assertIn("reasons", result)
         self.assertIn("likely_risks", result)
+
+    def test_language_fit_is_advisory_and_bounded(self):
+        manifest = {"annotations": {"interests": ["python"]}, "detected": {"files": {"pyproject.toml": {}}, "dependencies": []}}
+        mismatch = deterministic_match(manifest, {"language": "Go", "topics": ["python"], "license": "MIT"})
+        self.assertEqual(["python"], mismatch["project_languages"])
+        self.assertEqual(["go"], mismatch["candidate_languages"])
+        self.assertIn("language_integration", mismatch["likely_risks"])
+        self.assertTrue(any("candidate languages differ" in reason for reason in mismatch["reasons"]))
+        self.assertEqual(["gap"], mismatch["language_flags"])
+        self.assertEqual([], mismatch["conflicts"]); self.assertFalse(mismatch["suppressed"]); self.assertGreater(mismatch["relevance_score"], 0)
+        self.assertEqual(["compatible"], deterministic_match(manifest, {"language": "Python", "license": "MIT"})["language_flags"])
+        self.assertEqual(["go", "python"], deterministic_match(manifest, {"languages": ["Python", "Go"], "license": "MIT"})["candidate_languages"])
+        unknown = deterministic_match(manifest, {"license": "MIT"})
+        self.assertEqual(["unknown"], unknown["language_flags"]); self.assertNotIn("language_integration", unknown["likely_risks"])
+        explicit = {"detected": {"families": ["Go", "not-a-language", 42], "dependencies": []}}
+        self.assertEqual(["go"], deterministic_match(explicit, {"language": "Go"})["project_languages"])
+
+    def test_matcher_uses_meaningful_one_character_terms_and_exclusions(self):
+        base = {"annotations": {"interests": ["go", "ai", "mcp", "r", "c"],
+                                  "ignored_categories": ["application"],
+                                  "deliberate_exclusions": ["multi word"]},
+                "detected": {"dependencies": []}}
+        generic = deterministic_match(base, {"name": "and for application", "description": "tool"})
+        self.assertNotIn("and", generic["matched_terms"])
+        self.assertNotIn("for", generic["matched_terms"])
+        self.assertNotIn("application", generic["matched_terms"])
+        shared = deterministic_match(base, {"name": "multi"})
+        self.assertFalse(shared["suppressed"])
+        self.assertTrue(deterministic_match(base, {"name": "multi word"})["suppressed"])
+        self.assertTrue(deterministic_match(base, {"name": "go"})["suppressed"] is False)
+        ignored = deterministic_match({**base, "annotations": {**base["annotations"], "ignored_categories": ["go"]}}, {"name": "go"})
+        self.assertTrue(ignored["suppressed"])
+        gap = deterministic_match({"annotations": {"interests": ["r"]}, "detected": {"families": ["r"]}}, {"name": "compiler", "language": "Go"})
+        self.assertFalse(gap["suppressed"])
+        self.assertIn("gap", gap["language_flags"])
 
     def test_manifest_omits_malicious_github_remote_identity(self):
         with tempfile.TemporaryDirectory() as t:

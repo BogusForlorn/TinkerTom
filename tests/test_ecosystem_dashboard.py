@@ -6,8 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tinkertom.ecosystem import semantic_manifest_digest
-from tinkertom.ecosystem_dashboard import DashboardScheduler, DashboardServer, JS, _url, build_snapshot
+from tinkertom.ecosystem import review_currency_key, semantic_manifest_digest
+from tinkertom.ecosystem_safety import RULESET_VERSION
+from tinkertom.ecosystem_dashboard import CSS, DashboardScheduler, DashboardServer, JS, _assessment, _compact_summary, _text, _url, build_snapshot
 
 
 class Store:
@@ -29,6 +30,41 @@ class Store:
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_compact_summary_selects_persisted_current_rows_deterministically(self):
+        rows = [
+            {"project_id": "z", "project": "Same", "current": True, "assessment": {"status": "persisted", "recommendation": "trial"}, "_data": {"relevance_score": .655}, "review": {"status": "reviewed", "verdict": "recommended"}, "review_current": True},
+            {"project_id": "a", "project": "Same", "current": True, "assessment": {"status": "persisted", "recommendation": "not_recommended", "conflicts": ["x"]}, "_data": {"relevance_score": .655}, "review": {"status": "pending", "outcome": "pending"}, "review_stale": True},
+            {"project_id": "ignored", "project": "Top", "current": False, "assessment": {"status": "persisted"}, "_data": {"relevance_score": 1}},
+        ]
+        summary = _compact_summary(rows)
+        self.assertEqual(("a", "Same", 66), (summary["project_id"], summary["project"], summary["interest_percent"]))
+        self.assertEqual("pending", summary["review"]); self.assertEqual(1, summary["other_count"]); self.assertFalse(summary["other_project_caution"])
+        rows[1]["review_stale"] = True
+        self.assertTrue(_compact_summary(rows)["review_stale"])
+
+    def test_compact_summary_distinguishes_missing_and_zero_and_other_caution(self):
+        zero = {"project_id": "p", "project": "P", "current": True, "assessment": {"status": "persisted", "recommendation": "watch"}, "_data": {"relevance_score": 0}}
+        summary = _compact_summary([zero])
+        self.assertTrue(summary["has_current_rating"]); self.assertEqual(0, summary["interest_percent"])
+        self.assertTrue(_compact_summary([])["no_current_rating"])
+        top = dict(zero, project_id="top", project="Top", _data={"relevance_score": .9})
+        other = dict(zero, project_id="q", project="Q", _data={"relevance_score": .1}, assessment={"status": "persisted", "recommendation": "not_recommended", "conflicts": []})
+        self.assertTrue(_compact_summary([top, other])["other_project_caution"])
+
+    def test_compact_summary_does_not_display_missing_review(self):
+        row = {"project_id": "p", "project": "P", "current": True, "assessment": {"status": "persisted", "recommendation": "watch"}, "_data": {"relevance_score": .5}, "review": {"status": "error", "outcome": "error"}}
+        self.assertIsNone(_compact_summary([row])["review"])
+
+    def test_dashboard_projection_removes_spoofing_controls(self):
+        for value in ("\u0085", "\u202e", "\u2066", "\u200b", "\ufeff"):
+            self.assertNotIn(value, _text("safe" + value + "text"))
+
+    def test_language_assessment_projection_is_bounded_and_rendered(self):
+        value = _assessment({"relevance_score": .5, "language_flags": ["gap", "conflict", "bad"], "project_languages": ["python"], "candidate_languages": ["go"], "integration_guidance": ["use a separate service", "secret token=bad"]})
+        self.assertEqual(["gap"], value["language_flags"])
+        self.assertEqual(["use a separate service", "[redacted]"], value["integration_guidance"])
+        self.assertIn("Language fit", JS); self.assertIn("Integration guidance", JS)
+
     def test_global_snapshot_is_bounded_sanitized_and_read_only(self):
         store = Store(); store.projects += [{"id": "p2", "host_path": "/tmp/private", "name": "x", "annotations": {}}]
         store.candidates += [{**store.candidates[0], "github_id": i, "name": "n"} for i in range(2, 140)]
@@ -51,7 +87,7 @@ class SnapshotTests(unittest.TestCase):
         report = json.dumps({"verdict": "recommended", "confidence": "high", "summary": "safe", "benefits": [], "risks": [], "required_checks": [], "scope_boundaries": []})
         store.assessments[(1, digest, "e" * 64)] = {"data": {"relevance_score": .9}}
         store.reviews = [
-            {"id": 1, "project_id": "p1", "github_id": 1, "status": "reviewed", "verdict": "recommended", "manifest_digest": digest, "evidence_digest": "e" * 64, "provider": "codex", "model": "gpt-test", "profile": "general", "prompt_schema": "schema-v1", "report": report},
+            {"id": 1, "project_id": "p1", "github_id": 1, "status": "reviewed", "verdict": "recommended", "manifest_digest": digest, "evidence_digest": "e" * 64, "assessment_key": review_currency_key({"relevance_score": .9}, digest, "e" * 64, {"ruleset_version": RULESET_VERSION, "report_digest": ""}), "provider": "codex", "model": "gpt-test", "profile": "general", "prompt_schema": "schema-v1", "report": report},
             {"id": 2, "project_id": "p2", "github_id": 1, "status": "reviewed", "verdict": "watch", "manifest_digest": "old", "evidence_digest": "e" * 64, "report": report},
         ]
         store.candidates.append({"github_id": 2, "owner": "o", "name": "private", "public": 0, "canonical_url": "https://github.com/o/private", "evidence_digest": "f" * 64})
@@ -64,6 +100,30 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual({"sample_count", "latest_stars", "latest_forks", "deltas_per_day"}, set(candidate["trend"])); self.assertEqual({"stars"}, set(candidate["trend"]["deltas_per_day"]))
         self.assertEqual("codex", candidate["assessments"][0]["review"]["provider"]); self.assertNotIn("raw_response_hash", json.dumps(result))
 
+    def test_exact_currency_required_but_route_does_not_matter(self):
+        store = Store(); digest = semantic_manifest_digest(store.manifest); assessment = {"relevance_score": .9, "reasons": ["match"]}
+        store.assessments[(1, digest, "e" * 64)] = {"data": assessment}
+        base = {"id": 1, "project_id": "p1", "github_id": 1, "status": "reviewed", "verdict": "recommended", "manifest_digest": digest, "evidence_digest": "e" * 64, "report": "{}"}
+        store.reviews = [dict(base, assessment_key=None), dict(base, id=2, assessment_key="old")]
+        self.assertFalse(build_snapshot(store)["candidates"][0]["review_current"])
+        key = review_currency_key(assessment, digest, "e" * 64, {"ruleset_version": RULESET_VERSION, "report_digest": ""})
+        store.reviews = [dict(base, assessment_key=key, provider="route-a", model="one", profile="a"), dict(base, id=2, assessment_key=key, provider="route-b", model="two", profile="b")]
+        self.assertTrue(build_snapshot(store)["candidates"][0]["review_current"])
+
+    def test_current_matches_rank_before_alphabetical_history_and_retain_bound(self):
+        store = Store(); digest = semantic_manifest_digest(store.manifest); store.candidates = [
+            {"github_id": 2, "owner": "a", "name": "irrelevant", "public": 1, "canonical_url": "https://github.com/a/irrelevant", "evidence_digest": "f" * 64},
+            {"github_id": 1, "owner": "z", "name": "relevant", "public": 1, "canonical_url": "https://github.com/z/relevant", "evidence_digest": "e" * 64},
+        ]; store.assessments[(1, digest, "e" * 64)] = {"data": {"relevance_score": .8}}
+        result = build_snapshot(store)
+        self.assertEqual([1, 2], [candidate["github_id"] for candidate in result["candidates"]]); self.assertEqual(2, len(result["candidates"])); self.assertTrue(result["candidates"][0]["current_match"])
+        def private_keys(value):
+            if isinstance(value, dict):
+                return [key for key, item in value.items() if isinstance(key, str) and key.startswith("_")] + sum((private_keys(item) for item in value.values()), [])
+            if isinstance(value, list): return sum((private_keys(item) for item in value), [])
+            return []
+        self.assertEqual([], private_keys(result))
+
     def test_safety_status_does_not_change_assessment_recommendation(self):
         store = Store(); store.assessments[(1, semantic_manifest_digest(store.manifest), "e" * 64)] = {"data": {"relevance_score": .9}}
         baseline = build_snapshot(store)["candidates"][0]["assessments"][0]["assessment"]["recommendation"]
@@ -72,18 +132,38 @@ class SnapshotTests(unittest.TestCase):
 
     def test_links_and_structured_safety_are_tightly_bounded(self):
         self.assertIsNone(_url("https://user:pass@example.test/repo")); self.assertIsNone(_url("https://example.test:444/repo")); self.assertIsNone(_url("javascript:alert(1)")); self.assertEqual("https://example.test:443/repo", _url("https://example.test:443/repo"))
-        store = Store(); store.safety = {"status": "unknown", "coverage": {"file_count": -1, "byte_count": 999999999, "limitations": []}, "findings": [{"rule_id": "x", "severity": "high", "location": "a", "count": -2}, {"rule_id": "y", "severity": "low", "location": "b", "count": 1000}]}
+        store = Store(); store.safety = {"status": "unknown", "coverage": {"file_count": -1, "byte_count": 999999999, "limitations": []}, "findings": [{"rule_id": "instruction_takeover", "severity": "high", "location": "a", "count": -2}, {"rule_id": "concealment", "severity": "medium", "location": "b", "count": 1000}]}
         safety = build_snapshot(store)["candidates"][0]["safety"]
         self.assertEqual("incomplete", safety["status"]); self.assertEqual(0, safety["coverage"]["file_count"]); self.assertEqual(0, safety["coverage"]["byte_count"]); self.assertEqual([0, 0], [f["count"] for f in safety["findings"]])
+
+    def test_safety_projection_keeps_known_indicators_and_drops_unknown_labels(self):
+        store = Store(); store.safety = {"status": "suspicious", "coverage": {"bounded": True, "complete": False, "file_count": 1, "byte_count": 10, "limitations": []}, "findings": [
+            {"rule_id": "secret_exfiltration", "severity": "high", "location": "evidence:readme:README.md", "count": 2},
+            {"rule_id": "unknown_rule", "severity": "high", "location": "evidence:readme:README.md", "count": 3},
+            {"rule_id": "tool_execution", "severity": "critical", "location": "evidence:readme:README.md", "count": 4},
+        ]}
+        findings = build_snapshot(store)["candidates"][0]["safety"]["findings"]
+        self.assertEqual([{"rule_id": "secret_exfiltration", "severity": "high", "location": "evidence:readme:README.md", "count": 2}], findings)
 
     def test_no_forbidden_imports_or_mutation_controls(self):
         source = Path("tinkertom/ecosystem_dashboard.py").read_text()
         for forbidden in ("ecosystem_delivery", "ecosystem_review", "ecosystem_service", "dashboard_action", "perform_action", "def _future", "do_POST"):
             self.assertNotIn(forbidden, source)
-        for unsafe in ("innerHTML", "document.write", "eval(", "fetch('/api/action", "<button", "<form"):
+        for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "fetch('/api/action", "<button", "<form"):
             self.assertNotIn(unsafe, JS)
         self.assertEqual(1, JS.count("fetch('/api/state')")); self.assertIn("textContent", JS); self.assertIn("createElement", JS)
         self.assertIn("line('GitHub ID',c.github_id)", JS)
+        self.assertIn("Current matches", JS); self.assertIn("details", JS); self.assertIn("summary", JS); self.assertIn("Other discoveries (", JS)
+
+    def test_progressive_disclosure_renderer_contract(self):
+        self.assertIn("className='candidate'", JS); self.assertIn("Interest not rated", JS); self.assertIn("Other project caution", JS)
+        for label in ("GitHub ID", "Availability", "Current match", "Description", "Language", "Topics", "Platforms", "License", "Archived", "Fork", "Trend/activity", "Safety", "Safety coverage", "Safety finding", "Score", "Confidence", "Language fit", "Project languages", "Candidate languages", "Language overlap", "Integration guidance", "Reasons", "Matched terms", "Benefits", "Risks", "Conflicts", "Missing context", "Recommendation", "Deep review"):
+            self.assertIn(label, JS)
+        for safety in ("Suspicious", "Not scanned", "Incomplete/partial", "Complete, no indicators", "unavailable", "archived"):
+            self.assertIn(safety, JS)
+        self.assertIn("noreferrer noopener", JS); self.assertIn("target='_blank'", JS); self.assertIn("detail-hint", JS)
+        self.assertNotIn(".setAttribute('open'", JS); self.assertNotIn("open=true", JS); self.assertNotIn(" open", JS)
+        self.assertIn("text-overflow:ellipsis", CSS); self.assertIn("summary:focus-visible", CSS); self.assertIn("details", CSS)
 
 
 class SchedulerTests(unittest.TestCase):

@@ -1,14 +1,18 @@
 import asyncio
 import json
+import sqlite3
+import socket
+import threading
 import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
-from tinkertom.ecosystem import RadarStore, _hash, collect_manifest, semantic_manifest_digest
+from tinkertom.ecosystem import EvidenceQuotaExceeded, RadarStore, _hash, collect_manifest, semantic_manifest_digest, review_currency_key
 from tinkertom.ecosystem_github import discover_public_repositories
 from tinkertom.ecosystem_sources import SourceConfig
-from tinkertom.ecosystem_scheduler import SchedulerConfig, load_scheduler_config, run_radar_cycle
+from tinkertom.ecosystem_scheduler import SchedulerConfig, load_scheduler_config, run_radar_cycle, _error, _lease_heartbeat
 
 
 class SearchClient:
@@ -25,7 +29,7 @@ class SchedulerTests(unittest.TestCase):
 
     @staticmethod
     def _config(**changes):
-        values = {"max_source_leads": 0, "max_github_candidates": 0, "max_evidence": 0,
+        values = {"max_source_leads": 0, "max_github_candidates": 0, "max_github_queries": 8, "max_evidence": 0,
                   "max_reverification": 0, "max_assessments": 0, "max_deep_reviews": 0}
         values.update(changes)
         return SchedulerConfig(**values)
@@ -38,6 +42,87 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaises(ValueError): SchedulerConfig(max_projects=True)
         with self.assertRaises(ValueError): SchedulerConfig(min_review_score=float("nan"))
         with self.assertRaises(ValueError): SchedulerConfig(max_github_candidates=True)
+
+    def test_error_classification_is_structural_and_does_not_leak_exception_text(self):
+        cases = ((RuntimeError("https://secret/runtime"), "runtime"),
+                 (ValueError("validation token"), "validation"),
+                 (sqlite3.OperationalError("sqlite secret"), "database"),
+                 (UnicodeError("unicode secret"), "io"),
+                 (OSError("/private/path"), "io"),
+                 (HTTPError("https://secret.example/private?token=abc", 503,
+                            "secret HTTP response", {}, None), "network"),
+                 (URLError("https://secret.example/unreachable?token=abc"), "network"),
+                 (socket.timeout("socket timeout https://secret.example"), "network"),
+                 (TimeoutError("timeout https://secret"), "network"),
+                 (EvidenceQuotaExceeded("quota secret"), "quota"))
+        for exc, category in cases:
+            try:
+                result = _error("step", exc)
+                self.assertEqual(result["category"], category)
+                self.assertNotIn(str(exc), json.dumps(result))
+                self.assertNotIn("secret.example", json.dumps(result))
+            finally:
+                if isinstance(exc, HTTPError):
+                    exc.close()
+
+    def test_lease_heartbeat_renews_without_long_sleep(self):
+        class Store:
+            def __init__(self): self.calls = []
+            def acquire_scheduler_lease(self, owner, **kwargs): self.calls.append((owner, kwargs)); return True
+        class ImmediateEvent:
+            def __init__(self): self.waits = 0; self.stopped = False
+            def wait(self, _interval=None):
+                self.waits += 1
+                return self.waits > 1 or self.stopped
+            def set(self): self.stopped = True
+            def is_set(self): return self.stopped
+        store = Store()
+        real_event = threading.Event
+        events = []
+        def event_factory():
+            event = ImmediateEvent() if not events else real_event()
+            events.append(event)
+            return event
+        with patch("tinkertom.ecosystem_scheduler.threading.Event", side_effect=event_factory):
+            stop, thread = _lease_heartbeat(store, "heartbeat", 3, "2026-01-01T00:00:00Z")
+            thread.join(2)
+            stop.set()
+        self.assertTrue(store.calls)
+        self.assertEqual(store.calls[0][0], "heartbeat")
+
+    def test_invalid_project_host_paths_are_skipped_before_path_construction(self):
+        class Store(RadarStore):
+            def list_projects(self):
+                return [{"id": "bad", "host_path": None}, {"id": "also-bad", "host_path": 12},
+                        {"id": "blank", "host_path": "   "}]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_radar_cycle(Store(Path(tmp) / "state"), config=self._config(), owner="bad-host")
+        self.assertEqual(result["projects"], [])
+        self.assertEqual(result["errors"], [])
+
+    def test_evidence_partial_with_digest_is_collected_without_partial_cycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); project = root / "project"; project.mkdir(); store = RadarStore(root / "state")
+            store.add_project(project); store.upsert_candidate(self._candidate(1, evidence_digest=""))
+            with patch("tinkertom.ecosystem_scheduler.collect_candidate_evidence",
+                       return_value={"status": "partial", "evidence_digest": "d" * 64,
+                                     "reason_codes": ["tree_request_failed"]}):
+                result = run_radar_cycle(store, config=self._config(max_evidence=1), owner="partial-evidence")
+        self.assertEqual(result["status"], "success")
+        self.assertEqual((result["evidence_collected"], result["evidence_partial"], result["evidence_failed"]), (1, 1, 0))
+        self.assertEqual(result["evidence_reasons"], {"tree_request_failed": 1})
+
+    def test_evidence_no_digest_and_thrown_exception_are_failed_with_bounded_reasons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); project = root / "project"; project.mkdir(); store = RadarStore(root / "state")
+            store.add_project(project)
+            store.upsert_candidate(self._candidate(1, evidence_digest="")); store.upsert_candidate(self._candidate(2, evidence_digest=""))
+            with patch("tinkertom.ecosystem_scheduler.collect_candidate_evidence",
+                       side_effect=[{"status": "partial", "reason_codes": ["https://raw-secret"]}, RuntimeError("raw secret https://url")]):
+                result = run_radar_cycle(store, config=self._config(max_evidence=2), owner="failed-evidence")
+        self.assertEqual(result["evidence_failed"], 2)
+        self.assertEqual(result["evidence_reasons"], {"no_digest": 1, "exception": 1})
+        self.assertNotIn("raw-secret", json.dumps(result))
 
     def test_lease_and_run_accessor_are_public_and_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -61,7 +146,7 @@ class SchedulerTests(unittest.TestCase):
 
     def test_scheduler_config_file_requires_exact_contract(self):
         valid = {"version": 1, "max_projects": 8, "max_source_leads": 25,
-                 "max_github_candidates": 20, "max_evidence": 10,
+                 "max_github_candidates": 20, "max_github_queries": 8, "max_evidence": 10,
                  "max_reverification": 10, "max_assessments": 50,
                  "max_deep_reviews": 3, "min_review_score": 0.0,
                  "lease_duration_seconds": 300}
@@ -85,6 +170,7 @@ class SchedulerTests(unittest.TestCase):
             root = Path(tmp); project = root / "project"; project.mkdir()
             store = RadarStore(root / "state"); store.add_project(project)
             config = SchedulerConfig(max_source_leads=0, max_github_candidates=0,
+                                     max_github_queries=0,
                                      max_evidence=0, max_reverification=0,
                                      max_assessments=0, max_deep_reviews=0)
             first = run_radar_cycle(store, config=config, owner="test-owner", clock="2026-01-01T00:00:00Z")
@@ -201,6 +287,102 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(set(matched), {"alpha", "beta"})
             self.assertEqual(len(store.list_projects()), 2)
 
+    def test_scheduler_preserves_discovery_order_through_reverify_evidence_and_assessment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); project = root / "project"; project.mkdir(); store = RadarStore(root / "state")
+            store.add_project(project, annotations={"purpose": "tools"})
+            for github_id in (30, 5, 17):
+                store.upsert_candidate(self._candidate(github_id, evidence_digest=""))
+            reverified = []; evidenced = []; assessed = []
+
+            def collect(store, client, candidate):
+                evidenced.append(candidate["github_id"])
+                store.update_candidate_evidence_digest(candidate["github_id"], "d" * 64)
+                return {"status": "success"}
+
+            def match(manifest, candidate, evidence):
+                assessed.append(candidate["github_id"])
+                return {"relevance_score": 1.0}
+
+            def verify(store, client, ids, limit):
+                reverified.extend(ids)
+                return {"status": "success", "checked": len(ids), "verified_ids": list(ids)}
+
+            with patch("tinkertom.ecosystem_scheduler.discover_public_repositories",
+                       return_value={"status": "success", "ids": [30, 5, 17]}), \
+                 patch("tinkertom.ecosystem_scheduler.reverify_public_repositories", side_effect=verify), \
+                 patch("tinkertom.ecosystem_scheduler.collect_candidate_evidence", side_effect=collect), \
+                 patch("tinkertom.ecosystem_scheduler.deterministic_match", side_effect=match):
+                result = run_radar_cycle(store, config=self._config(max_github_candidates=3,
+                    max_reverification=3, max_evidence=3, max_assessments=3), owner="ordered",
+                    clock="2026-01-01T00:00:00Z", github_client=SearchClient())
+            self.assertEqual(reverified, [30, 5, 17])
+            self.assertEqual(evidenced, [30, 5, 17])
+            self.assertEqual(assessed, [30, 5, 17])
+            self.assertEqual((result["evidence"], result["assessments"]), (3, 3))
+
+    def test_global_github_query_budget_spans_projects_and_charges_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); first = root / "first"; second = root / "second"; first.mkdir(); second.mkdir()
+            store = RadarStore(root / "state"); store.add_project(first); store.add_project(second)
+            calls = []
+            def discovery(*args, **kwargs):
+                calls.append(kwargs["query_limit"])
+                return {"status": "partial", "queries": ["q1", "q2"] if len(calls) == 1 else ["q3"], "ids": []}
+            with patch("tinkertom.ecosystem_scheduler.discover_public_repositories", side_effect=discovery):
+                result = run_radar_cycle(store, config=self._config(max_github_candidates=10, max_github_queries=2),
+                                         owner="query-budget", clock="2026-01-01T00:00:00Z", github_client=SearchClient())
+            self.assertEqual(calls, [2]); self.assertEqual(result["github_queries"], 2)
+
+    def test_default_github_query_budget_is_bounded_per_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); first = root / "first"; second = root / "second"; first.mkdir(); second.mkdir()
+            store = RadarStore(root / "state"); store.add_project(first); store.add_project(second)
+            calls = []
+
+            def discovery(*args, **kwargs):
+                calls.append(kwargs["query_limit"])
+                return {"status": "success", "queries": ["q1", "q2", "q3", "q4"], "ids": []}
+
+            config = SchedulerConfig(max_source_leads=0, max_github_candidates=10,
+                                     max_evidence=0, max_reverification=0,
+                                     max_assessments=0, max_deep_reviews=0)
+            with patch("tinkertom.ecosystem_scheduler.discover_public_repositories", side_effect=discovery):
+                result = run_radar_cycle(store, config=config, owner="default-query-budget",
+                                         clock="2026-01-01T00:00:00Z", github_client=SearchClient())
+            self.assertEqual(calls, [4, 4])
+            self.assertEqual(result["github_queries"], 8)
+            self.assertEqual(result["errors"], [])
+
+    def test_scheduler_evidence_requires_successful_reverification_and_nonempty_repository(self):
+        class Client:
+            def get_json(self, path, **kwargs):
+                github_id = int(path.rsplit("/", 1)[-1])
+                if github_id == 2:
+                    return {"ok": False, "status": 404, "payload": {}}
+                if github_id == 3:
+                    return {"ok": False, "status": 503, "payload": {}}
+                return {"ok": True, "status": 200, "payload": {"id": 1, "owner": {"login": "owner"},
+                    "name": "repo-1", "private": False, "visibility": "public", "size": 1}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); project = root / "project"; project.mkdir(); store = RadarStore(root / "state")
+            store.add_project(project)
+            store.upsert_candidate(self._candidate(1, evidence_digest=""))
+            store.upsert_candidate(self._candidate(2, evidence_digest=""))
+            store.upsert_candidate({**self._candidate(3, evidence_digest=""), "size_kb": 0})
+            evidenced = []
+
+            def collect(store, client, candidate):
+                evidenced.append(candidate["github_id"])
+                return {"status": "error"}
+
+            with patch("tinkertom.ecosystem_scheduler.collect_candidate_evidence", side_effect=collect):
+                result = run_radar_cycle(store, config=self._config(max_reverification=3,
+                    max_evidence=1), owner="eligibility", clock="2026-01-01T00:00:00Z", github_client=Client())
+            self.assertEqual(evidenced, [1])
+            self.assertEqual(result["evidence"], 1)
+
     def test_unavailable_candidates_and_review_identity_freshness(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); project = root / "project"; project.mkdir(); store = RadarStore(root / "state")
@@ -219,14 +401,18 @@ class SchedulerTests(unittest.TestCase):
             manifest = collect_manifest(project, {"purpose": "tools"}, now="2026-01-01T00:00:00Z")
             store.save_manifest(pid, manifest)
             mdigest = semantic_manifest_digest(manifest)
-            store.create_review(project_id=pid, github_id=2, manifest_digest="stale", evidence_digest="b" * 64, status="reviewed")
+            store.create_review(project_id=pid, github_id=2, manifest_digest=mdigest,
+                evidence_digest="b" * 64, assessment_key="deliberately-wrong", status="reviewed")
             calls = []
             with patch("tinkertom.ecosystem_scheduler.deterministic_match", return_value={"relevance_score": 1.0}), \
                  patch("tinkertom.ecosystem_scheduler._run_reviewer", side_effect=lambda *args: calls.append(args[3])) as run_review:
                 run_radar_cycle(store, config=self._config(max_assessments=1, max_deep_reviews=1), owner="fresh-1",
                     clock="2026-01-01T00:00:01Z")
+                self.assertEqual(calls, [2])
+                currency = review_currency_key({"relevance_score": 1.0}, mdigest, "b" * 64,
+                    {"ruleset_version": "ecosystem-safety-v1", "report_digest": ""})
                 store.create_review(project_id=pid, github_id=2, manifest_digest=mdigest,
-                    evidence_digest="b" * 64, status="running")
+                    evidence_digest="b" * 64, assessment_key=currency, status="running")
                 run_radar_cycle(store, config=self._config(max_assessments=1, max_deep_reviews=1), owner="fresh-2",
                     clock="2026-01-01T00:00:02Z")
             self.assertEqual(calls, [2]); run_review.assert_called_once()
@@ -239,8 +425,9 @@ class SchedulerTests(unittest.TestCase):
                 store.upsert_candidate(self._candidate(1))
                 calls = []
                 async def reviewer(*args): calls.append(args[2])
-                run_radar_cycle(store, config=self._config(max_assessments=1, max_deep_reviews=1), reviewer=reviewer,
-                    owner="async", clock="2026-01-01T00:00:00Z")
+                with patch("tinkertom.ecosystem_scheduler.deterministic_match", return_value={"relevance_score": 1.0}):
+                    run_radar_cycle(store, config=self._config(max_assessments=1, max_deep_reviews=1), reviewer=reviewer,
+                        owner="async", clock="2026-01-01T00:00:00Z")
                 self.assertEqual(calls, [1])
         asyncio.run(exercise())
 
