@@ -106,12 +106,59 @@ if [ "$tinkertom_setup_shell" = auto ]; then
 fi
 
 if [ "$tinkertom_setup_system" = true ]; then
+    if ! "$tinkertom_setup_python" -m pip --version >/dev/null 2>&1; then
+        tinkertom_setup_distro=''
+        if [ -r /etc/os-release ]; then
+            tinkertom_setup_distro=$(awk -F= '$1 == "ID" { gsub(/"/, "", $2); print $2; exit }' /etc/os-release)
+        fi
+        case "$tinkertom_setup_distro" in
+            debian|kali|ubuntu) tinkertom_setup_pip_hint='Install python3-pip, then rerun setup.sh --system.' ;;
+            *) tinkertom_setup_pip_hint='Install pip for that Python, then rerun setup.sh --system.' ;;
+        esac
+        printf '%s\n' "Selected Python ($tinkertom_setup_python) has no usable pip. $tinkertom_setup_pip_hint" >&2
+        exit 1
+    fi
     "$tinkertom_setup_python" "$tinkertom_setup_root/scripts/install-tools.py" --platform "$tinkertom_setup_platform" --system --shell "$tinkertom_setup_shell"
 else
-    if [ ! -x "$tinkertom_setup_root/.venv/bin/python" ]; then
-        "$tinkertom_setup_python" -m venv "$tinkertom_setup_root/.venv"
+    tinkertom_setup_venv="$tinkertom_setup_root/.venv"
+    tinkertom_setup_venv_python="$tinkertom_setup_venv/bin/python"
+    if [ ! -e "$tinkertom_setup_venv_python" ] && [ ! -L "$tinkertom_setup_venv_python" ]; then
+        if ! "$tinkertom_setup_python" -m venv "$tinkertom_setup_venv"; then
+            if [ ! -x "$tinkertom_setup_venv_python" ] || ! "$tinkertom_setup_venv_python" -c 'import sys' >/dev/null 2>&1; then
+                printf '%s\n' "Could not create a runnable venv at $tinkertom_setup_venv; it was retained for diagnosis." >&2
+                exit 1
+            fi
+            printf '%s\n' "venv creation returned an error, but its runnable interpreter was retained; continuing with diagnosis." >&2
+        fi
     fi
-    "$tinkertom_setup_root/.venv/bin/python" "$tinkertom_setup_root/scripts/install-tools.py" --platform "$tinkertom_setup_platform" --shell "$tinkertom_setup_shell"
+    if [ ! -x "$tinkertom_setup_venv_python" ] || ! "$tinkertom_setup_venv_python" -c 'import sys' >/dev/null 2>&1; then
+        printf '%s\n' "Existing venv interpreter is unusable: $tinkertom_setup_venv_python (retained; remove or repair it manually, then rerun setup.sh)." >&2
+        exit 1
+    fi
+    tinkertom_setup_python_version=$("$tinkertom_setup_venv_python" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+    if ! "$tinkertom_setup_venv_python" -m pip --version >/dev/null 2>&1; then
+        printf '%s\n' "pip is missing from $tinkertom_setup_venv_python; attempting the interpreter's ensurepip recovery." >&2
+        if ! "$tinkertom_setup_venv_python" -m ensurepip --upgrade || ! "$tinkertom_setup_venv_python" -m pip --version >/dev/null 2>&1; then
+            case "$(uname -s)" in
+                Linux)
+                    tinkertom_setup_distro=''
+                    if [ -r /etc/os-release ]; then
+                        tinkertom_setup_distro=$(awk -F= '$1 == "ID" { gsub(/"/, "", $2); print $2; exit }' /etc/os-release)
+                    fi
+                    case "$tinkertom_setup_distro" in
+                        debian|kali|ubuntu)
+                            tinkertom_setup_venv_hint="Install the distro package python${tinkertom_setup_python_version}-venv (or python3-venv), then rerun setup.sh." ;;
+                        *)
+                            tinkertom_setup_venv_hint='Install the Python venv/ensurepip support for this distribution, then rerun setup.sh.' ;;
+                    esac
+                    ;;
+                *) tinkertom_setup_venv_hint='Install the Python venv/ensurepip support for this operating system, then rerun setup.sh.' ;;
+            esac
+            printf '%s\n' "Could not restore pip for $tinkertom_setup_venv_python (Python $tinkertom_setup_python_version). $tinkertom_setup_venv_hint" >&2
+            exit 1
+        fi
+    fi
+    "$tinkertom_setup_venv_python" "$tinkertom_setup_root/scripts/install-tools.py" --platform "$tinkertom_setup_platform" --shell "$tinkertom_setup_shell"
 fi
 
 if [ "$tinkertom_setup_shell" != none ]; then

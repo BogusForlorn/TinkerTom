@@ -323,12 +323,24 @@ class InstallerTests(unittest.TestCase):
             log = root / 'calls.jsonl'
             python.write_text('#!' + sys.executable + '\n' + '''import json, os, sys
 from pathlib import Path
+args = sys.argv[1:]
 with Path(os.environ['TT_SETUP_TEST_LOG']).open('a') as log:
-    log.write(json.dumps(sys.argv[1:]) + '\\n')
-if sys.argv[1:3] == ['-m', 'venv']:
+    log.write(json.dumps(args) + '\\n')
+mode = os.environ.get('TT_SETUP_MODE', '')
+marker = Path(os.environ['TT_SETUP_TEST_LOG']).with_suffix('.recovered')
+if args[:3] == ['-m', 'pip', '--version'] and mode in ('pipless', 'partial-create', 'unrecoverable', 'system-pipless') and not marker.exists():
+    sys.exit(4)
+if args[:2] == ['-m', 'ensurepip']:
+    if mode == 'unrecoverable':
+        sys.exit(5)
+    marker.touch()
+    sys.exit(0)
+if args[:2] == ['-m', 'venv']:
     binary = Path(sys.argv[3]) / 'bin/python'
     binary.parent.mkdir(parents=True)
     binary.symlink_to(Path(__file__).resolve())
+    if mode == 'partial-create':
+        sys.exit(6)
 ''')
             python.chmod(0o755)
             uname = root / 'uname'
@@ -388,6 +400,101 @@ if sys.argv[1:3] == ['-m', 'venv']:
             result = subprocess.run([*auto_command, '--python', str(old_python)], env=brew_env, capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn('Installing Python', result.stdout)
+
+    def test_setup_venv_pip_recovery_and_safe_failures(self):
+        with tempfile.TemporaryDirectory(prefix='tt setup recovery ') as d:
+            fixture_root = Path(d)
+            source_setup = ROOT / 'setup.sh'
+            source_python = fixture_root / 'fixture-python'
+            source_python.write_text('#!' + sys.executable + '''
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+log = Path(os.environ['TT_SETUP_TEST_LOG'])
+with log.open('a') as stream:
+    stream.write(json.dumps(args) + '\\n')
+mode = os.environ.get('TT_SETUP_MODE', '')
+marker = log.with_suffix('.recovered')
+if args[:2] == ['-c', 'import sys; print("%d.%d" % sys.version_info[:2])']:
+    print('3.14')
+    sys.exit(0)
+if args[:3] == ['-m', 'pip', '--version'] and mode in ('pipless', 'partial-create', 'unrecoverable', 'system-pipless') and not marker.exists():
+    sys.exit(4)
+if args[:2] == ['-m', 'ensurepip']:
+    if mode == 'unrecoverable':
+        sys.exit(5)
+    marker.touch()
+    sys.exit(0)
+if args[:2] == ['-m', 'venv']:
+    binary = Path(args[2]) / 'bin/python'
+    binary.parent.mkdir(parents=True)
+    binary.symlink_to(Path(__file__).resolve())
+    if mode == 'partial-create':
+        sys.exit(6)
+''')
+            source_python.chmod(0o755)
+
+            def run_case(mode='', system=False, existing=None):
+                case = fixture_root / (mode or ('broken' if existing else 'normal'))
+                case.mkdir()
+                shutil.copyfile(source_setup, case / 'setup.sh')
+                log = case / 'calls.jsonl'
+                env = dict(os.environ, SHELL='/usr/bin/zsh', TT_SETUP_MODE=mode,
+                           TT_SETUP_TEST_LOG=str(log), PATH=str(fixture_root) + os.pathsep + os.environ['PATH'])
+                if existing:
+                    interpreter = case / '.venv/bin/python'
+                    interpreter.parent.mkdir(parents=True)
+                    interpreter.write_text(existing)
+                    interpreter.chmod(0o755)
+                command = ['sh', str(case / 'setup.sh'), '--python', str(source_python), '--no-shell']
+                if system:
+                    command.append('--system')
+                return case, subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+
+            _, normal = run_case()
+            self.assertEqual(normal.returncode, 0, normal.stderr)
+            normal_calls = [json.loads(line) for line in (fixture_root / 'normal/calls.jsonl').read_text().splitlines()]
+            self.assertFalse(any(call[:2] == ['-m', 'ensurepip'] for call in normal_calls))
+
+            _, pipless = run_case('pipless')
+            self.assertEqual(pipless.returncode, 0, pipless.stderr)
+            pipless_calls = [json.loads(line) for line in (fixture_root / 'pipless/calls.jsonl').read_text().splitlines()]
+            self.assertIn(['-m', 'ensurepip', '--upgrade'], pipless_calls)
+            self.assertEqual(pipless_calls[-1][-2:], ['--shell', 'none'])
+
+            partial, partial_result = run_case('partial-create')
+            self.assertEqual(partial_result.returncode, 0, partial_result.stderr)
+            self.assertIn('returned an error', partial_result.stderr)
+            partial_calls = [json.loads(line) for line in (partial / 'calls.jsonl').read_text().splitlines()]
+            self.assertIn(['-m', 'ensurepip', '--upgrade'], partial_calls)
+            self.assertTrue((partial / '.venv/bin/python').is_symlink())
+
+            failed, failed_result = run_case('unrecoverable')
+            self.assertNotEqual(failed_result.returncode, 0)
+            self.assertIn(str(failed / '.venv/bin/python'), failed_result.stderr)
+            self.assertIn('Python 3.14', failed_result.stderr)
+            self.assertRegex(failed_result.stderr, r'python(?:3\.14-venv|3-venv)')
+            failed_calls = [json.loads(line) for line in (failed / 'calls.jsonl').read_text().splitlines()]
+            self.assertFalse(any(str(failed / 'scripts/install-tools.py') in arg for call in failed_calls for arg in call))
+            self.assertFalse(any(any(token in arg.lower() for token in ('apt', 'sudo', 'brew', 'get-pip')) for call in failed_calls for arg in call))
+            self.assertTrue((failed / '.venv/bin/python').is_symlink())
+
+            broken, broken_result = run_case(existing='#!/bin/sh\nexit 1\n')
+            self.assertNotEqual(broken_result.returncode, 0)
+            self.assertIn('Existing venv interpreter is unusable', broken_result.stderr)
+            self.assertIn('retained', broken_result.stderr)
+            self.assertTrue((broken / '.venv/bin/python').exists())
+            broken_calls = [json.loads(line) for line in (broken / 'calls.jsonl').read_text().splitlines()]
+            self.assertFalse(any(str(broken / 'scripts/install-tools.py') in arg for call in broken_calls for arg in call))
+            self.assertFalse(any(any(token in arg.lower() for token in ('apt', 'sudo', 'brew', 'get-pip')) for call in broken_calls for arg in call))
+
+            system, system_result = run_case('system-pipless', system=True)
+            self.assertNotEqual(system_result.returncode, 0)
+            self.assertIn('no usable pip', system_result.stderr)
+            self.assertRegex(system_result.stderr, r'python3-pip|Install pip')
+            system_calls = [json.loads(line) for line in (system / 'calls.jsonl').read_text().splitlines()]
+            self.assertFalse(any(str(system / 'scripts/install-tools.py') in arg for call in system_calls for arg in call))
+            self.assertFalse(any(any(token in arg.lower() for token in ('apt', 'sudo', 'brew', 'get-pip')) for call in system_calls for arg in call))
 
     @unittest.skipUnless(shutil.which('bash'), 'bash not installed')
     def test_bash_aliases_and_capitalized_launcher_preserve_arguments(self):

@@ -72,7 +72,7 @@ source ~/.zshrc                    # bash: source ~/.bashrc
 tinkertom doctor
 ```
 
-Python 3.11+ and Git are required. Setup finds a compatible installed Python; on macOS, if none is found and Homebrew is installed, it installs Python 3.13 through Homebrew. Otherwise it prints the missing prerequisite. You do not need to activate the venv for later use: the installer writes launchers bound to the Python that installed them.
+Python 3.11+, its `venv`/`ensurepip` support, pip, and Git are required. Setup finds a compatible installed Python; on macOS, if none is found and Homebrew is installed, it installs Python 3.13 through Homebrew. Otherwise it prints the missing prerequisite. You do not need to activate the venv for later use: the installer writes launchers bound to the Python that installed them. If an existing venv has no pip, setup attempts `venv-python -m ensurepip --upgrade` and then stops with the exact interpreter path and a distro-specific venv package hint if recovery fails; rerun setup after installing that support. Setup does not delete or replace a runnable existing venv automatically.
 
 For an explicit installation without a venv:
 
@@ -83,7 +83,7 @@ source ~/.zshrc                    # or open a new terminal
 tinkertom doctor
 ```
 
-`--system` passes `--break-system-packages` to pip for the selected Python and installs TinkerTom plus its Python dependencies. It requires pip with that option and permission to install packages; choose a writable Python or run with the necessary privileges. Run it outside any activated venv. It can change packages used by other programs. RTK, Beads and source clones still live in the checkout's `.tools/` directory. Keep the checkout: the Python package is installed in editable mode. The installer doesn't install the provider CLIs or transfer logins.
+`--system` preflights pip for the selected Python, then passes `--break-system-packages` to pip for installation. If pip is missing, setup stops before the installer and suggests `python3-pip` on Debian/Kali/Ubuntu (or the corresponding pip package elsewhere); it does not bootstrap system pip. Choose a writable Python or run with the necessary privileges. Run it outside any activated venv. It can change packages used by other programs. RTK, Beads and source clones still live in the checkout's `.tools/` directory. Keep the checkout: the Python package is installed in editable mode. The installer doesn't install the provider CLIs or transfer logins.
 
 Setup detects zsh or bash from `SHELL`, then adds or updates one managed block in the corresponding startup file while preserving other settings. It enables `tinkertom claude`, `tinkertom codex`, `TinkerTom`, `tinkertom-claude` and `tinkertom-codex` from your current project directory. The sourced file derives its install path from its own location and supports both installation modes. Re-running setup does not duplicate its managed block. New terminals load the commands automatically; setup cannot change the environment of an already-open parent shell, so source its startup file once or open a new terminal.
 
