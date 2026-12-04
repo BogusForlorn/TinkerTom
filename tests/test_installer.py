@@ -5,11 +5,13 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import tarfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -213,13 +215,31 @@ class InstallerTests(unittest.TestCase):
     def test_system_pip_override_is_scoped_and_package_install_is_editable(self):
         pins = json.loads((ROOT / 'tools.lock.json').read_text())
         with patch.object(installer.subprocess, 'run') as run:
+            def assert_no_onnxruntime(arguments):
+                normalized = (
+                    re.sub(r'[-_.]+', '-', str(argument).strip().lower())
+                    for argument in arguments
+                )
+                self.assertFalse(any(value.startswith('onnxruntime') for value in normalized), arguments)
+
             installer.install_python_packages(pins, False)
-            self.assertNotIn('--break-system-packages', run.call_args.args[0])
+            command = run.call_args.args[0]
+            self.assertNotIn('--break-system-packages', command)
+            self.assertEqual(command.count(pins['headroom']['httpx_distribution']), 1)
+            assert_no_onnxruntime(command)
             installer.install_python_packages(pins, True)
             command = run.call_args.args[0]
             self.assertEqual(command[:4], [sys.executable, '-m', 'pip', 'install'])
             self.assertIn('--break-system-packages', command)
             self.assertEqual(command[command.index('-e') + 1], str(ROOT))
+            self.assertEqual(command.count(pins['headroom']['httpx_distribution']), 1)
+            assert_no_onnxruntime(command)
+
+        project = tomllib.loads((ROOT / 'pyproject.toml').read_text())
+        suite = project['project']['optional-dependencies']['suite']
+        self.assertEqual(suite.count(pins['headroom']['httpx_distribution']), 1)
+        normalized_suite = (re.sub(r'[-_.]+', '-', str(item).strip().lower()) for item in suite)
+        self.assertFalse(any(item.startswith('onnxruntime') for item in normalized_suite), suite)
 
     def test_launcher_replaces_symlink_without_changing_target_and_runs_without_activation(self):
         with tempfile.TemporaryDirectory(prefix='tt install ') as d:

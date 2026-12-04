@@ -147,11 +147,29 @@ class SuiteTests(unittest.TestCase):
 
     @unittest.skipUnless(headroom_available(), "Headroom optional suite not installed")
     def test_real_headroom_compresses_json_without_network_and_preserves_anomaly(self):
+        import headroom
+        from headroom.transforms import ContentRouter
+
+        router = ContentRouter()
+        self.assertIsNotNone(router._get_smart_crusher())
+
         rows = [{"id": i, "status": "ok", "latency": 20, "message": "Request completed successfully"} for i in range(200)]
         rows[123].update(status="FATAL", message="unique database integrity error", latency=9999)
         original = json.dumps(rows)
-        with patch.object(socket.socket, "connect", side_effect=AssertionError("Compression must be local")):
-            compressed, metrics = headroom_compress(original)
+        with patch.dict(os.environ, {"HEADROOM_DETECT_BACKEND": "not-python"}, clear=False):
+            with patch.object(socket.socket, "connect", side_effect=AssertionError("Compression must be local")) as connect:
+                real_compress = headroom.compress
+
+                def checked_compress(*args, **kwargs):
+                    self.assertEqual(os.environ["HEADROOM_DETECT_BACKEND"], "python")
+                    return real_compress(*args, **kwargs)
+
+                with patch.object(headroom, "compress", side_effect=checked_compress) as compress:
+                    compressed, metrics = headroom_compress(original)
+            self.assertEqual(os.environ["HEADROOM_DETECT_BACKEND"], "python")
+            compress.assert_called_once()
+            self.assertEqual(compress.call_args.kwargs["kompress_model"], "disabled")
+            connect.assert_not_called()
         self.assertTrue(metrics["applied"])
         self.assertLess(len(compressed), len(original))
         self.assertIn("unique database integrity error", compressed)

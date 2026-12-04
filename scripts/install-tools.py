@@ -221,6 +221,7 @@ def install_python_packages(pins, system):
     if system:
         command.append("--break-system-packages")
     command += ["--only-binary=headroom-ai", "-e", str(ROOT), pins["headroom"]["distribution"],
+                pins["headroom"]["httpx_distribution"],
                 pins["chat"]["distribution"], pins["native_transport"]["distribution"]]
     subprocess.run(command, check=True)
 

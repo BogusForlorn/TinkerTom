@@ -31,6 +31,7 @@
     "tag": "v0.37.0",
     "commit": "32d7ca4577d599b8a5f811ada74cf31504302c9d",
     "distribution": "headroom-ai==0.37.0",
+    "httpx_distribution": "httpx==0.29.0",
     "integration": "local library; kompress disabled; no API proxy"
   },
   "chat": {

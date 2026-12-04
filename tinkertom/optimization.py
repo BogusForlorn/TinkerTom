@@ -77,6 +77,7 @@ def headroom_compress(text: str) -> tuple[str, dict]:
         return text, {"applied": False}
     # Headroom is a local library here. No proxy, model request, remote compressor,
     # conversation rewriting, automatic model download or credential changes.
+    os.environ["HEADROOM_DETECT_BACKEND"] = "python"
     for key in ("HEADROOM_TELEMETRY_DISABLED", "DO_NOT_TRACK", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "LITELLM_LOCAL_MODEL_COST_MAP", "TIKTOKEN_CACHE_DIR", "HEADROOM_TIKTOKEN_LOAD_TIMEOUT_SECONDS"):
         os.environ[key] = suite_environment()[key]
     from headroom import compress

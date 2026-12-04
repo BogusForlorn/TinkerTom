@@ -11,7 +11,7 @@
 | Short continuation prompts | Native session resume | Avoids repeating the objective/instructions each turn |
 | Checkpoints and circuit breakers | Supervisor | Limits repeated exploration, malformed loops and stale context |
 
-The checked-out sources are `.tools/src/rtk` and `.tools/src/headroom`, at pinned release commits recorded in `tools.lock.json`. RTK is installed from a checksum-verified upstream binary, and Headroom from the matching released Python wheel. This avoids installing a Rust compiler solely to build binaries already supplied upstream. The Python package includes its native Rust extension.
+The checked-out sources are `.tools/src/rtk` and `.tools/src/headroom`, at pinned release commits recorded in `tools.lock.json`. RTK is installed from a checksum-verified upstream binary, and Headroom from the matching released Python wheel. This avoids installing a Rust compiler solely to build binaries already supplied upstream. The Python package includes its native Rust extension, and SmartCrusher also needs the separately pinned `httpx` import dependency.
 
 The headroom and rtk commands are on the suite PATH loaded by zsh. Reproduce the installation with:
 
@@ -28,7 +28,7 @@ For Codex, the runner supplies concise instructions and the suite PATH. Compress
 
 ## Headroom mode
 
-The integration calls Headroom locally on new tool output before that output returns to the model. Neural Kompress is disabled, and no LLM API or compression proxy is called. Telemetry is disabled for suite-managed processes. Public tokenizer vocabularies are cached by the installer; metrics fall back to estimates if unavailable. The model name passed to the tokenizer is an accounting reference, not a model invocation.
+The integration calls Headroom locally on new tool output before that output returns to the model. TinkerTom explicitly selects Headroom's pure-Python content detector on both Linux and macOS: ONNX Runtime is neither required nor installed, and it does not provide the actual token reduction. The pure-Python detector chooses the compression strategy; native SmartCrusher still performs the compression. Neural Kompress is disabled, and no LLM API, compression proxy or neural model download is called. Telemetry is disabled for suite-managed processes. Public tokenizer vocabularies are cached by the installer; metrics fall back to estimates if unavailable. The model name passed to the tokenizer is an accounting reference, not a model invocation.
 
 This mode does not rewrite complete conversations, route subscription credentials through a proxy, add Serena globally or install Headroom's full optional ML/proxy stack. It preserves native provider prompt-cache prefixes. Smaller output doesn't imply the same percentage reduction in total input tokens, subscription usage or bills.
 
