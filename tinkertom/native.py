@@ -14,7 +14,7 @@ import termios
 import time
 import tomllib
 
-from .codex_proxy import CodexBridge
+from .codex_proxy import CLIENT_MAX_MESSAGE_BYTES, CodexBridge
 from .codex_proxy import CLAUDE_POLICY, coordinator_context, coordinator_policy
 from .config import load_config
 from .native_state import CONTINUE, NativeState
@@ -273,7 +273,7 @@ async def codex_ui(executable, extra, workspace, config, env, state, lease_fd):
                     if backend.returncode is not None or time.monotonic() >= deadline:
                         raise ValueError(f"Codex app-server did not start. See {state.directory / 'app-server.log'}")
                     await asyncio.sleep(0.1)
-                async with unix_serve(bridge.handle, socket_path, origins=[None], max_size=64 * 1024 * 1024, close_timeout=2):
+                async with unix_serve(bridge.handle, socket_path, origins=[None], max_size=CLIENT_MAX_MESSAGE_BYTES, close_timeout=2):
                     command = [executable, "--remote", "unix://" + socket_path, *flags, *extra]
                     proc = subprocess.Popen(command, cwd=workspace, env=env, pass_fds=(lease_fd,))
                     try:

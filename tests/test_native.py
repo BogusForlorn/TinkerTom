@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from tinkertom.cli import main
-from tinkertom.codex_proxy import COORDINATOR_EDIT_POLICY, COORDINATOR_POLICY, CodexBridge, exhausted_windows
+from tinkertom.codex_proxy import APP_SERVER_MAX_MESSAGE_BYTES, APP_SERVER_MAX_QUEUE, CLIENT_MAX_MESSAGE_BYTES, COORDINATOR_EDIT_POLICY, COORDINATOR_POLICY, CodexBridge, exhausted_windows
 from tinkertom.config import Config
 from tinkertom.mcp import TOOLS, response
 from tinkertom.native import claude_compaction_environment, claude_settings, claude_tool_search_mode, claude_ui, codex_settings, codex_ui, codex_start_permissions, coordinator_edit_args, mcp_config, native_profile_args, run_native
@@ -718,6 +718,64 @@ class BridgeTransportTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(message['params']['turn']['status'], 'completed')
             self.assertEqual([x['method'] for x in requests], ['thread/start', 'thread/list', 'mcpServerStatus/list', 'turn/start', 'turn/start'])
             self.assertEqual(requests[-1]['params']['threadId'], 'wire-session')
+
+    async def test_message_limit_constants(self):
+        self.assertEqual(APP_SERVER_MAX_MESSAGE_BYTES, 134217728)
+        self.assertEqual(CLIENT_MAX_MESSAGE_BYTES, 67108864)
+        self.assertIsInstance(APP_SERVER_MAX_QUEUE, int)
+        self.assertTrue(0 < APP_SERVER_MAX_QUEUE <= 16)
+        self.assertGreater(APP_SERVER_MAX_MESSAGE_BYTES, CLIENT_MAX_MESSAGE_BYTES)
+
+    async def _relay(self, size):
+        from websockets.asyncio.client import unix_connect
+        from websockets.asyncio.server import unix_serve
+        with tempfile.TemporaryDirectory(prefix='tt-big-') as directory:
+            workspace = Path(directory)
+            async def backend(client):
+                async for frame in client:
+                    d = json.loads(frame)
+                    await client.send(json.dumps({'id': d['id'], 'result': 'x' * size}))
+            state = NativeState(workspace / '.tinkertom/native/codex')
+            upstream, socket = str(workspace / 'upstream.sock'), str(workspace / 'proxy.sock')
+            bridge = CodexBridge(upstream, workspace, suite_environment(), state, Config().validate())
+            async with unix_serve(backend, upstream, max_size=None, compression=None), \
+                    unix_serve(bridge.handle, socket, max_size=CLIENT_MAX_MESSAGE_BYTES):
+                async with unix_connect(socket, max_size=None) as client:
+                    await client.send(json.dumps({'id': 1, 'method': 'plugin/list'}))
+                    yield bridge, client
+                    return
+
+    async def test_large_plugin_list_response_is_relayed(self):
+        size = 64 * 1024 * 1024 + 1024
+        async for bridge, client in self._relay(size):
+            message = json.loads(await asyncio.wait_for(client.recv(), 60))
+            self.assertEqual(message['id'], 1)
+            self.assertEqual(len(message['result']), size)
+
+    async def test_upstream_message_above_cap_is_rejected_and_cleaned_up(self):
+        from websockets.exceptions import ConnectionClosed
+        with patch('tinkertom.codex_proxy.APP_SERVER_MAX_MESSAGE_BYTES', 4096):
+            bridge = None
+            async for bridge, client in self._relay(8192):
+                with self.assertRaises(ConnectionClosed):
+                    await asyncio.wait_for(client.recv(), 10)
+            await asyncio.sleep(.1)
+            self.assertEqual(bridge.clients, {})
+
+    async def test_codex_ui_serves_client_socket_with_client_cap(self):
+        from websockets.asyncio.server import unix_serve
+        with tempfile.TemporaryDirectory() as d:
+            workspace = Path(d)
+            state = NativeState(workspace / '.tinkertom/native/codex')
+            async def server(*argv, **kwargs):
+                Path(argv[argv.index('--listen') + 1].removeprefix('unix://')).touch()
+                return SimpleNamespace(returncode=0)
+            ui = SimpleNamespace(returncode=0, poll=lambda: 0)
+            with patch('tinkertom.native.asyncio.create_subprocess_exec', side_effect=server), \
+                    patch('tinkertom.native.subprocess.Popen', return_value=ui), \
+                    patch('websockets.asyncio.server.unix_serve', wraps=unix_serve) as serve:
+                self.assertEqual(await codex_ui('codex', [], workspace, Config().validate(), {}, state, 0), 0)
+            self.assertEqual(serve.call_args.kwargs['max_size'], CLIENT_MAX_MESSAGE_BYTES)
 
 
 class NativeTerminalTests(unittest.TestCase):

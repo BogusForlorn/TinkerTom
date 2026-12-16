@@ -12,6 +12,13 @@ from .native_state import CONTINUE, schedule, wait_message
 from .providers import reset_time
 from .handover import handover_context
 
+# Codex 0.160 app-server emits a single ~73 MB `plugin/list` response. The real
+# `codex --remote` client was measured to accept 70,000,000-byte messages and
+# reject anything above 134,217,728 bytes, so that is the upstream ceiling.
+APP_SERVER_MAX_MESSAGE_BYTES = 128 * 1024 * 1024  # messages received from the local app-server
+CLIENT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024  # messages received from the TUI client
+APP_SERVER_MAX_QUEUE = 4  # bound buffered large upstream messages
+
 
 COORDINATOR_POLICY = """
 You are the coordinating and reviewing model for this TinkerTom session. Implementation changes go through the code_worker MCP tool with a bounded task and explicit file scope. The main coordinator plans, reviews worker diffs, requests worker corrections, runs acceptance checks, and delivers the result.
@@ -214,7 +221,8 @@ class CodexBridge:
         tasks = []
         try:
             # Codex rejects Sec-WebSocket-Extensions on the control socket.
-            async with unix_connect(self.upstream, compression=None, max_size=64 * 1024 * 1024, close_timeout=2) as upstream:
+            async with unix_connect(self.upstream, compression=None, max_size=APP_SERVER_MAX_MESSAGE_BYTES,
+                                      max_queue=APP_SERVER_MAX_QUEUE, close_timeout=2) as upstream:
                 self.clients[connection] = upstream
 
                 async def client():
