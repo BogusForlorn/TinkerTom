@@ -14,6 +14,8 @@ import uuid
 from .process import run_process
 from .optimization import deduplicate, rtk_available, rtk_path, suite_environment
 from .storage import atomic_write
+from .storage import canonical_workspace, local_storage_path
+from .native_state import bound_session_directory, bound_session_directory_for_session
 
 
 def preview(path: Path, max_bytes: int) -> str:
@@ -65,21 +67,53 @@ def compress_file(path: Path, directory: Path, headroom: bool) -> tuple[Path, di
 
 
 def compact(argv: list[str], workspace: Path, max_bytes: int = 8000, timeout: float = 900,
-            *, use_rtk: bool = False, headroom: bool = True, raw: bool = False, shell: str | None = None) -> int:
+            *, use_rtk: bool = False, headroom: bool = True, raw: bool = False, shell: str | None = None,
+            native_cwd: bool = False) -> int:
     if argv and argv[0] == "--":
         argv = argv[1:]
     if not argv and shell is None:
         raise ValueError("Supply a command after --")
     if max_bytes < 256 or timeout <= 0:
         raise ValueError("max-bytes must be >= 256 and timeout must be positive")
-    root = Path(os.environ.get("TINKERTOM_TASK_DIR", str(workspace / ".tinkertom")))
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    directory = root / "command-logs" / uuid.uuid4().hex[:12]
+    execution_cwd = canonical_workspace(workspace)
+    native_workspace = os.environ.get("TINKERTOM_NATIVE_WORKSPACE")
+    if os.environ.get("TINKERTOM_MANAGED") == "1" and native_workspace and native_cwd:
+        execution_cwd = Path.cwd().resolve()
+        workspace = canonical_workspace(native_workspace)
+        if not execution_cwd.is_relative_to(workspace):
+            execution_cwd = workspace
+    else:
+        workspace = canonical_workspace(workspace)
+    inherited = os.environ.get("TINKERTOM_TASK_DIR")
+    session_ref = os.environ.get("TINKERTOM_SESSION_REF")
+    session_id = os.environ.get("TINKERTOM_NATIVE_SESSION_ID")
+    if os.environ.get("TINKERTOM_MANAGED") == "1" and (session_ref or session_id):
+        if session_id:
+            resolved = bound_session_directory_for_session(workspace, os.environ.get("TINKERTOM_PROVIDER"),
+                                                           session_id, session_ref)
+        else:
+            bound = bound_session_directory(workspace, os.environ.get("TINKERTOM_PROVIDER"), session_ref)
+            resolved = (bound, session_ref) if bound is not None else None
+        if resolved is None:
+            raise ValueError("Native MCP session is not yet associated with a verified provider session")
+        bound, resolved_ref = resolved
+        inherited = str(bound)
+        session_ref = resolved_ref
+    try:
+        root = local_storage_path(workspace, inherited) if inherited else local_storage_path(workspace)
+    except ValueError:
+        # A parent/native process may have left its task directory in the
+        # environment. Never let that redirect this project's logs.
+        root = local_storage_path(workspace)
+    root = local_storage_path(workspace, root)
+    command_logs = local_storage_path(workspace, root / "command-logs")
+    command_logs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory = local_storage_path(workspace, command_logs / uuid.uuid4().hex[:12])
     original = shell if shell is not None else shlex.join(argv)
     rewritten = None
     if use_rtk and not raw and rtk_available():
         result = subprocess.run([rtk_path(), "rewrite", original], capture_output=True, text=True,
-                                timeout=5, env=suite_environment(), cwd=workspace)
+                                timeout=5, env=suite_environment(), cwd=execution_cwd)
         # RTK 0.48: 3 is a usable rewrite with an ask rule. The enclosing
         # coding CLI still owns authorization; our hook never auto-allows tools.
         if result.returncode == 2:
@@ -94,7 +128,7 @@ def compact(argv: list[str], workspace: Path, max_bytes: int = 8000, timeout: fl
     for sig in old:
         signal.signal(sig, lambda *_: stopped.__setitem__(0, True))
     try:
-        result = run_process(argv, cwd=workspace, prompt="", log_dir=directory,
+        result = run_process(argv, cwd=execution_cwd, prompt="", log_dir=directory,
                              timeout=timeout, stopped=lambda: stopped[0], env=suite_environment())
     finally:
         for sig, handler in old.items():

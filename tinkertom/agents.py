@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -14,11 +15,13 @@ import uuid
 from .beads import local_lock, text_arg
 from .config import load_config
 from .hooks import settings_file
-from .native_state import CONTINUE
+from .native_state import CONTINUE, bound_session_directory
 from .optimization import provider_environment, SUITE_ROOT
 from .process import run_process
-from .providers import command, copilot_command, parse_report
+from .providers import (command, copilot_command, has_fallback_exclusion_evidence,
+                        parse_report)
 from .storage import atomic_write
+from .storage import canonical_workspace, local_storage_path, sanitize_context
 
 
 _COPILOT_TOKEN_MAX_BYTES = 16 * 1024
@@ -27,6 +30,52 @@ _COPILOT_REMOTE_PROBE_TIMEOUT = 2
 _COPILOT_REMOTE_HELP_MAX_BYTES = 16 * 1024
 _CLAUDE_AUTH_PROBE_TIMEOUT = 3
 _CLAUDE_AUTH_MAX_BYTES = 16 * 1024
+
+
+def _helper_path(workspace, path, root):
+    """Return a helper artifact path only when no component is an alias."""
+    workspace = canonical_workspace(workspace)
+    root = Path(root)
+    path = Path(path)
+    if not root.is_absolute():
+        root = workspace / root
+    if not path.is_absolute():
+        path = workspace / path
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("Helper artifact path must stay in its request root") from exc
+    current = root
+    if current.is_symlink():
+        raise ValueError("Helper artifact root must not be a symlink")
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Helper artifact paths must not contain symlinks")
+    return local_storage_path(workspace, path)
+
+
+def _helper_file(workspace, path, root):
+    """Validate a helper control/output file before any read or write."""
+    return _helper_path(workspace, path, root)
+
+
+def helper_artifact_root(workspace, *, create=True):
+    """Capture the caller's native helper directory once for this operation."""
+    workspace = canonical_workspace(workspace)
+    reference = os.environ.get("TINKERTOM_SESSION_REF")
+    if os.environ.get("TINKERTOM_MANAGED") == "1" and reference:
+        provider = os.environ.get("TINKERTOM_PROVIDER")
+        bound = bound_session_directory(workspace, provider, reference)
+        if bound is None:
+            raise ValueError("Native MCP session reference is not associated with a verified conversation")
+        root = bound / "agents"
+    else:
+        root = workspace / ".tinkertom" / "agents"
+    root = _helper_path(workspace, root, workspace / ".tinkertom")
+    if create:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root
 
 
 def _usable_copilot_token(value):
@@ -268,38 +317,61 @@ def git_snapshot_changed(before, after):
 
 
 def active_config(workspace):
+    workspace = canonical_workspace(workspace)
+    context_trusted = sanitize_context(workspace)
     explicit = os.environ.get("TINKERTOM_CONFIG_PATH")
     if explicit:
-        path = Path(explicit)
-        if not path.is_file():
-            raise ValueError("Explicit TinkerTom config does not exist")
         try:
-            from .config import Config
-            data = json.loads(path.read_text())
-            config = Config(**data).validate()
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-            raise ValueError("Explicit TinkerTom config is invalid") from exc
-        provider = os.environ.get("TINKERTOM_PROVIDER", config.provider)
-        profile = os.environ.get("TINKERTOM_PROFILE", config.rubber_duck_profile)
-        if provider not in {"codex", "claude"} or profile not in {"general", "authorized_security"}:
-            raise ValueError("Invalid explicit TinkerTom provider/profile")
-        return replace(config, provider=provider, rubber_duck_profile=profile).validate()
-    directory = os.environ.get("TINKERTOM_NATIVE_DIR") or os.environ.get("TINKERTOM_TASK_DIR")
+            path = local_storage_path(workspace, explicit)
+        except ValueError:
+            # Ignore a config inherited from another project or native session.
+            path = None
+        if path is not None and not path.is_file():
+            raise ValueError("Explicit TinkerTom config does not exist")
+        if path is None:
+            explicit = None
+        else:
+            try:
+                from .config import Config
+                data = json.loads(path.read_text())
+                config = Config(**data).validate()
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("Explicit TinkerTom config is invalid") from exc
+            provider = os.environ.get("TINKERTOM_PROVIDER", config.provider) if context_trusted else config.provider
+            profile = os.environ.get("TINKERTOM_PROFILE", config.rubber_duck_profile) if context_trusted else config.rubber_duck_profile
+            if provider not in {"codex", "claude"} or profile not in {"general", "authorized_security"}:
+                raise ValueError("Invalid explicit TinkerTom provider/profile")
+            return replace(config, provider=provider, rubber_duck_profile=profile).validate()
+    directory = None
+    for inherited in (os.environ.get("TINKERTOM_NATIVE_DIR"), os.environ.get("TINKERTOM_TASK_DIR")):
+        if not inherited:
+            continue
+        try:
+            directory = local_storage_path(workspace, inherited)
+            break
+        except ValueError:
+            continue
     if directory:
-        path = Path(directory) / "config.json"
-        if path.exists():
-            from .config import Config
-            return Config(**json.loads(path.read_text())).validate()
-        state_path = Path(directory) / "state.json"
-        if state_path.exists():
-            from .config import Config
-            data = json.loads(state_path.read_text())
-            if "config" in data:
-                return Config(**data["config"]).validate()
-    return load_config(workspace, {"provider": os.environ.get("TINKERTOM_PROVIDER")})
+        from .config import Config
+        try:
+            path = local_storage_path(workspace, Path(directory) / "config.json")
+            if path.exists():
+                return Config(**json.loads(path.read_text())).validate()
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+        try:
+            state_path = local_storage_path(workspace, Path(directory) / "state.json")
+            if state_path.exists():
+                data = json.loads(state_path.read_text())
+                if "config" in data:
+                    return Config(**data["config"]).validate()
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    return load_config(workspace, {"provider": os.environ.get("TINKERTOM_PROVIDER") if context_trusted else None})
 
 
 def selected_files(workspace, files):
+    workspace = canonical_workspace(workspace)
     if not isinstance(files, list) or len(files) > 20 or not all(isinstance(x, str) for x in files):
         raise ValueError("files must be a list of at most 20 workspace paths")
     selected = []
@@ -315,7 +387,7 @@ def helper_command(config, session, review, directory, workspace, *, reasoning_e
     argv = command(config, None if sessionless else session)
     if config.provider == "codex":
         effort = reasoning_effort or ("high" if review else "medium")
-        if effort not in {"low", "medium", "high"}:
+        if effort not in {"low", "medium", "high", "xhigh"}:
             raise ValueError("invalid reasoning effort")
         argv[-1:-1] = ["-c", f'model_reasoning_effort="{effort}"']
         if review:
@@ -349,20 +421,28 @@ def copilot_fallback_command(executable, model, remote_flags=()):
 
 def eligible_copilot_fallback(outcome):
     """Allow only Claude transport/login failures, never quota/billing/refusals."""
+    if getattr(outcome, "fallback_blocked", False) or getattr(outcome, "rate_limit_seen", False):
+        return False
     message = outcome.error or ""
     lowered = message.lower()
-    if outcome.error_kind == "rate_limit" or any(word in lowered for word in (
-            "rate limit", "quota", "billing", "credit balance", "payment required",
-            "insufficient_quota", "too many requests", "429")):
+    if outcome.error_kind == "rate_limit" or re.search(
+            r"\b(?:429|rate[-_ ]limit|too many requests)\b", lowered):
         return False
-    if outcome.error_kind == "fatal":
-        return any(word in lowered for word in (
-            "auth", "login", "log in", "sign in", "not logged", "unauthorized", "401", "403"))
-    if outcome.error_kind == "transient":
-        return any(word in lowered for word in (
-            "network", "timed out", "timeout", "connection", "connect", "socket", "dns",
-            "econn", "http", "500", "502", "503", "504", "bad gateway", "service unavailable"))
-    return False
+    if has_fallback_exclusion_evidence(lowered):
+        return False
+    auth_evidence = re.search(
+        r"(?:authentication failed|auth failed|not authenticated|not logged(?:\s+in)?|"
+        r"please (?:log|sign) in|unauthorized|oauth(?: token)?|refresh failure|"
+        r"could not be refreshed|\b401\b)", lowered)
+    network_evidence = re.search(
+        r"(?:network|timed out|timeout|connection (?:error|reset|refused|failed)|"
+        r"socket|dns|econn\w*|\bHTTP(?:/\d+(?:\.\d+)?)?\s+5\d{2}\b|"
+        r"\b(?:status|code)\s*[:=]?\s*5\d{2}\b|\b5\d{2}\s+(?:service|server|gateway)\b|"
+        r"bad gateway|service unavailable)", lowered)
+    # Concrete auth/network evidence is sufficient even when the provider
+    # parser assigned a generic fatal/transient kind. Bare status words such
+    # as 400/403/404 remain ineligible.
+    return bool(auth_evidence or network_evidence)
 
 
 def review_prompt(request):
@@ -380,7 +460,7 @@ def review_prompt(request):
 
 def rubber_duck_route(workspace, config=None):
     """Return the single canonical route identity used by callers and caches."""
-    workspace = Path(workspace)
+    workspace = canonical_workspace(workspace)
     config = config or active_config(workspace)
     parent = os.environ.get("TINKERTOM_PROVIDER", config.provider)
     if parent not in {"codex", "claude"}:
@@ -395,7 +475,7 @@ def rubber_duck_route(workspace, config=None):
 
 def authorized_security_refusal_fallback_route(workspace, config=None, primary=None):
     """The private, low-effort route used only after a Claude policy refusal."""
-    workspace = Path(workspace)
+    workspace = canonical_workspace(workspace)
     config = config or active_config(workspace)
     primary = primary or rubber_duck_route(workspace, config)
     if (config.rubber_duck_profile != "authorized_security" or
@@ -408,7 +488,7 @@ def authorized_security_refusal_fallback_route(workspace, config=None, primary=N
 
 
 def agent_call(kind, args, workspace: Path):
-    workspace = Path(workspace)
+    workspace = canonical_workspace(workspace)
     if os.environ.get("TINKERTOM_HELPER"):
         raise ValueError("Helpers cannot recursively delegate or launch rubber ducks")
     config = active_config(workspace)
@@ -417,7 +497,8 @@ def agent_call(kind, args, workspace: Path):
     if (review and not config.rubber_duck) or (not review and not config.delegate_coding):
         raise ValueError(f"{kind} is disabled in project configuration")
     if internal_security_fallback:
-        if config.rubber_duck_profile != "authorized_security" or os.environ.get("TINKERTOM_PROVIDER", config.provider) != "codex":
+        if (config.rubber_duck_profile != "authorized_security" or
+                os.environ.get("TINKERTOM_PROVIDER", config.provider) != "codex"):
             raise ValueError("authorized security refusal fallback is unavailable")
         route = authorized_security_refusal_fallback_route(workspace, config)
     elif review:
@@ -455,14 +536,16 @@ def agent_call(kind, args, workspace: Path):
                "actual_provider": provider, "actual_model": model,
                "specification": specification, "context": context, "files": [str(p) for p in files], "snapshots": snapshots}
     complete_review_prompt = review_prompt(request) if review else None
-    root = workspace / ".tinkertom/agents"
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Resolve once.  A provider can switch conversations while a helper is
+    # running; that must not move this request's records mid-operation.
+    root = helper_artifact_root(workspace)
     fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
     # Review cache contains only identical, explicitly supplied evidence. Coding
     # requests always get a new ID so a changed working tree is never skipped.
-    directory = root / (fingerprint if review else uuid.uuid4().hex)
+    directory = _helper_path(workspace, root / (fingerprint if review else uuid.uuid4().hex), root)
     directory.mkdir(exist_ok=True, mode=0o700)
-    result_path = directory / "result.json"
+    _helper_path(workspace, directory, root)
+    result_path = _helper_file(workspace, directory / "result.json", root)
     stop = [False]
     old = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     for sig in old:
@@ -486,8 +569,9 @@ def agent_call(kind, args, workspace: Path):
                                       not inherited_copilot_token.strip()))
             # These are independent CLI sessions. Do not inherit the parent's
             # nesting guard, session identity or native lifecycle hooks.
-            for key in ("TINKERTOM_NATIVE_DIR", "TINKERTOM_TASK_DIR", "TINKERTOM_CONFIG_PATH",
+            for key in ("TINKERTOM_NATIVE_DIR", "TINKERTOM_NATIVE_WORKSPACE", "TINKERTOM_TASK_DIR", "TINKERTOM_CONFIG_PATH",
                         "TINKERTOM_PROFILE", "TINKERTOM_ATTEMPT",
+                        "TINKERTOM_SESSION_REF", "TINKERTOM_SESSION_UNRESOLVED", "TINKERTOM_NATIVE_SESSION_ID",
                         "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_PID", "CODEX_THREAD_ID"):
                 env.pop(key, None)
             env.update(TINKERTOM_HELPER="1", TINKERTOM_MANAGED="1", TINKERTOM_PROVIDER=provider,
@@ -505,9 +589,10 @@ def agent_call(kind, args, workspace: Path):
             env["PYTHONPATH"] = str(SUITE_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
             child = replace(config, provider=provider, model=model, executable=provider,
                             permissions="standard" if review else config.permissions)
-            atomic_write(directory / "request.json", json.dumps(request, indent=2))
-            atomic_write(directory / "config.json", json.dumps(child.to_dict()))
-            previous = json.loads((directory / "state.json").read_text()) if (directory / "state.json").exists() else {}
+            atomic_write(_helper_file(workspace, directory / "request.json", root), json.dumps(request, indent=2))
+            atomic_write(_helper_file(workspace, directory / "config.json", root), json.dumps(child.to_dict()))
+            state_path = _helper_file(workspace, directory / "state.json", root)
+            previous = json.loads(state_path.read_text()) if state_path.exists() else {}
             state = {"session_id": None if internal_security_fallback else previous.get("session_id"), "provider": provider, "profile": profile, "model": model,
                      "requested_primary_provider": provider, "requested_primary_model": model,
                      "actual_provider": provider, "actual_model": model,
@@ -517,7 +602,7 @@ def agent_call(kind, args, workspace: Path):
                 state.update(session_id=None, next_run_at=0)
             def save(**fields):
                 state.update(fields)
-                atomic_write(directory / "state.json", json.dumps(state, indent=2))
+                atomic_write(_helper_file(workspace, directory / "state.json", root), json.dumps(state, indent=2))
 
             def auth_note(diagnostic):
                 if diagnostic.get("status") != "available":
@@ -552,8 +637,9 @@ def agent_call(kind, args, workspace: Path):
                     fallback_env["COPILOT_GITHUB_TOKEN"] = resolved_token
                     fallback_env.pop("GH_TOKEN", None)
                     fallback_env.pop("GITHUB_TOKEN", None)
-                    for key in ("TINKERTOM_NATIVE_DIR", "TINKERTOM_TASK_DIR", "TINKERTOM_CONFIG_PATH",
+                    for key in ("TINKERTOM_NATIVE_DIR", "TINKERTOM_NATIVE_WORKSPACE", "TINKERTOM_TASK_DIR", "TINKERTOM_CONFIG_PATH",
                                 "TINKERTOM_PROFILE", "TINKERTOM_ATTEMPT",
+                                "TINKERTOM_SESSION_REF", "TINKERTOM_SESSION_UNRESOLVED", "TINKERTOM_NATIVE_SESSION_ID",
                                 "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
                                 "CLAUDE_PID", "CODEX_THREAD_ID"):
                         fallback_env.pop(key, None)
@@ -563,7 +649,7 @@ def agent_call(kind, args, workspace: Path):
                         fallback = run_process(
                             copilot_fallback_command(copilot, config.copilot_fallback_model, remote_flags),
                             cwd=Path(isolated), prompt=complete_review_prompt,
-                            log_dir=directory / "copilot-attempt", timeout=config.agent_timeout_seconds,
+                            log_dir=_helper_path(workspace, directory / "copilot-attempt", root), timeout=config.agent_timeout_seconds,
                             env=fallback_env, stopped=lambda: stop[0], provider="copilot")
                     _redact_copilot_log(directory / "copilot-attempt" / "stdout.log", resolved_token)
                     _redact_copilot_log(directory / "copilot-attempt" / "stderr.log", resolved_token)
@@ -572,7 +658,7 @@ def agent_call(kind, args, workspace: Path):
                         fallback_text = _redact_copilot_token(fallback.final_text, resolved_token)
                         request.update(actual_provider=actual_provider, actual_model=actual_model,
                                        primary_failure=primary_failure, **auth_fields(primary_auth_diagnostic))
-                        atomic_write(directory / "request.json", json.dumps(request, indent=2))
+                        atomic_write(_helper_file(workspace, directory / "request.json", root), json.dumps(request, indent=2))
                         for key, value in fallback.usage.items():
                             if type(value) in (int, float):
                                 state["usage"][key] = state["usage"].get(key, 0) + value
@@ -584,7 +670,7 @@ def agent_call(kind, args, workspace: Path):
                                   "report": fallback_text[-16000:], "log_dir": str(directory),
                                   "cached": False, "usage": state["usage"],
                                   "note": "Copilot fallback review; coordinator must verify findings."}
-                        atomic_write(result_path, json.dumps(result, indent=2))
+                        atomic_write(_helper_file(workspace, result_path, root), json.dumps(result, indent=2))
                         save(status="reviewed", provider=actual_provider, model=actual_model,
                              actual_provider=actual_provider, actual_model=actual_model,
                              primary_failure=primary_failure, **auth_fields(primary_auth_diagnostic),
@@ -603,7 +689,7 @@ def agent_call(kind, args, workspace: Path):
                                primary_failure=safe_primary_failure,
                                fallback_failure=fallback_failure,
                                **auth_fields(primary_auth_diagnostic))
-                atomic_write(directory / "request.json", json.dumps(request, indent=2))
+                atomic_write(_helper_file(workspace, directory / "request.json", root), json.dumps(request, indent=2))
                 result = {"provider": actual_provider, "profile": profile, "model": actual_model,
                           "requested_primary_provider": provider, "requested_primary_model": model,
                           "actual_provider": actual_provider, "actual_model": actual_model,
@@ -613,7 +699,7 @@ def agent_call(kind, args, workspace: Path):
                           **auth_fields(primary_auth_diagnostic),
                           "status": "blocked", "reason": reason, "log_dir": str(directory),
                           "cached": False, "usage": state["usage"]}
-                atomic_write(result_path, json.dumps(result, indent=2))
+                atomic_write(_helper_file(workspace, result_path, root), json.dumps(result, indent=2))
                 save(status="blocked", provider=actual_provider, model=actual_model,
                      actual_provider=actual_provider, actual_model=actual_model,
                      fallback_diagnostic=fallback_diagnostic,
@@ -632,7 +718,7 @@ def agent_call(kind, args, workspace: Path):
                     return copilot_fallback(f"{provider} CLI is missing")
                 raise ValueError(f"{provider} CLI is missing; the helper will not switch provider or billing route")
             child = replace(child, executable=executable)
-            atomic_write(directory / "config.json", json.dumps(child.to_dict()))
+            atomic_write(_helper_file(workspace, directory / "config.json", root), json.dumps(child.to_dict()))
             feedback, turns, failures = "", 0, 0
             with tempfile.TemporaryDirectory(prefix="tt-duck-") as isolated:
                 cwd = Path(isolated) if review else workspace
@@ -643,7 +729,7 @@ def agent_call(kind, args, workspace: Path):
                         break
                     attempt = uuid.uuid4().hex[:12]
                     env["TINKERTOM_ATTEMPT"] = attempt
-                    log_dir = directory / "attempts" / attempt
+                    log_dir = _helper_path(workspace, directory / "attempts" / attempt, root)
                     if review:
                         prompt = complete_review_prompt
                     else:
@@ -661,8 +747,10 @@ def agent_call(kind, args, workspace: Path):
                     prompt += "\n" + feedback
                     save(status="running")
                     git_before = git_snapshot(workspace) if not review else None
+                    default_effort = ("xhigh" if review and provider == "codex" and
+                                      profile == "general" and model == "gpt-6.2-sol" else None)
                     outcome = run_process(helper_command(child, None if internal_security_fallback else state.get("session_id"), review, directory, workspace,
-                                                         reasoning_effort=("low" if internal_security_fallback else None),
+                                                         reasoning_effort=("low" if internal_security_fallback else default_effort),
                                                          sessionless=internal_security_fallback),
                         cwd=cwd, prompt=prompt, log_dir=log_dir, timeout=config.agent_timeout_seconds, env=env,
                         stopped=lambda: stop[0], provider=provider, on_session=lambda sid: save(session_id=sid))
@@ -708,7 +796,7 @@ def agent_call(kind, args, workspace: Path):
                                   "report": outcome.final_text[-16000:] if review else report,
                                   "log_dir": str(directory), "cached": False, "usage": state["usage"],
                                   "note": "Independent model feedback; coordinator must verify findings." if review else "Edits are in the working tree; coordinator review and acceptance checks are still required."}
-                        atomic_write(result_path, json.dumps(result, indent=2))
+                        atomic_write(_helper_file(workspace, result_path, root), json.dumps(result, indent=2))
                         save(status=result["status"])
                         return json.dumps(result), result["status"] == "blocked"
                     if turns >= config.worker_max_turns:
@@ -724,8 +812,13 @@ def agent_call(kind, args, workspace: Path):
 
 def helpers_waiting(workspace, attempt):
     """Pause a headless parent's timeout only for its live helper quota waits."""
-    for path in (workspace / ".tinkertom/agents").glob("*/state.json"):
+    root = helper_artifact_root(workspace, create=False)
+    for path in root.glob("*/state.json"):
         try:
+            directory = path.parent
+            if (path.is_symlink() or not path.is_file() or directory.is_symlink() or
+                    _helper_file(workspace, path, root) != path):
+                continue
             state = json.loads(path.read_text())
             if state.get("parent_attempt") != attempt or state.get("status") != "waiting":
                 continue

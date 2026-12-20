@@ -31,14 +31,16 @@ class Config:
     rubber_duck_profile: str = "general"
     codex_worker_model: str = "gpt-5.6-luna"
     claude_worker_model: str = "sonnet"
-    codex_duck_model: str = "gpt-5.6-sol"
+    codex_duck_model: str = "gpt-6.2-sol"
     claude_duck_model: str = "opus"
     codex_security_duck_model: str = "gpt-daybreak-blue-latest"
     claude_security_duck_model: str = "claude-opus-4-6"
     claude_pentest_model: str = "claude-opus-4-6"
     copilot_fallback: bool = True
     copilot_fallback_model: str = "claude-opus-5.5"
-    codex_native_model: str = "gpt-daybreak-blue-latest"
+    # None means the project did not configure a native model. Native routing
+    # supplies the profile-specific historic/default model in that case.
+    codex_native_model: str | None = None
     agent_timeout_seconds: float = 900
     worker_max_turns: int = 8
     verify: list[str] | None = None
@@ -70,9 +72,12 @@ class Config:
             raise ValueError("Optimizer and orchestration switches must be booleans")
         for name in ("codex_worker_model", "claude_worker_model", "codex_duck_model", "claude_duck_model",
                      "codex_security_duck_model", "claude_security_duck_model", "claude_pentest_model",
-                     "copilot_fallback_model", "codex_native_model"):
+                     "copilot_fallback_model"):
             if not isinstance(getattr(self, name), str) or not getattr(self, name).strip():
                 raise ValueError(f"{name} must be a model name")
+        if self.codex_native_model is not None and (
+                not isinstance(self.codex_native_model, str) or not self.codex_native_model.strip()):
+            raise ValueError("codex_native_model must be a nonempty model name when configured")
         if type(self.worker_max_turns) is not int or not 1 <= self.worker_max_turns <= 100:
             raise ValueError("worker_max_turns must be 1..100")
         if self.verify is None:

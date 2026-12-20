@@ -160,6 +160,34 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.task_dir("../../etc")
 
+    def test_attempts_directory_symlink_blocks_before_provider(self):
+        state = self.create()
+        other = self.store.create("Other task", Config().to_dict())
+        attempts = self.store.task_dir(other["id"]) / "attempts"
+        attempts.mkdir()
+        (self.store.task_dir(state["id"]) / "attempts").symlink_to(attempts, target_is_directory=True)
+
+        status, _ = self.run_task(state, ["complete"])
+
+        self.assertEqual(status, "blocked")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(list(attempts.iterdir()), [])
+
+    def test_checkpoint_symlink_blocks_before_provider(self):
+        state = self.create()
+        other = self.store.create("Other task", Config().to_dict())
+        checkpoint = self.store.task_dir(other["id"]) / "checkpoint.md"
+        checkpoint.write_text("other task checkpoint")
+        local_checkpoint = self.store.task_dir(state["id"]) / "checkpoint.md"
+        local_checkpoint.unlink()
+        local_checkpoint.symlink_to(checkpoint)
+
+        status, _ = self.run_task(state, ["complete"])
+
+        self.assertEqual(status, "blocked")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(checkpoint.read_text(), "other task checkpoint")
+
     def test_config_rejects_typos_invalid_ranges_and_types(self):
         (self.store.workspace / "tinkertom.toml").write_text("cooldown_second = 4\n")
         with self.assertRaises(ValueError):

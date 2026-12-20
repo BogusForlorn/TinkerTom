@@ -20,9 +20,14 @@ from tinkertom.cli import main
 from tinkertom.codex_proxy import APP_SERVER_MAX_MESSAGE_BYTES, APP_SERVER_MAX_QUEUE, CLIENT_MAX_MESSAGE_BYTES, COORDINATOR_EDIT_POLICY, COORDINATOR_POLICY, CodexBridge, exhausted_windows
 from tinkertom.config import Config
 from tinkertom.mcp import TOOLS, response
-from tinkertom.native import claude_compaction_environment, claude_settings, claude_tool_search_mode, claude_ui, codex_settings, codex_ui, codex_start_permissions, coordinator_edit_args, mcp_config, native_profile_args, run_native
-from tinkertom.native_hooks import handle
-from tinkertom.native_state import NativeState, schedule
+from tinkertom.native import (_claude_project_key, _claude_transcript_verified, _normalize_claude_launch,
+                              _validate_claude_launch,
+                              _validate_native_workspace_args, claude_compaction_environment,
+                              claude_settings, claude_tool_search_mode, claude_ui, codex_settings,
+                              codex_ui, codex_start_permissions, coordinator_edit_args, mcp_config,
+                              native_profile_args, run_native)
+from tinkertom.native_hooks import _session_identity, handle
+from tinkertom.native_state import NativeState, schedule, state_records
 from tinkertom.optimization import suite_environment
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,19 +42,300 @@ class NativeTests(unittest.TestCase):
         self.config = Config(reset_buffer_seconds=0).validate()
         self.bridge = CodexBridge([], self.workspace, {}, self.state, self.config)
         self.bridge.incoming({'id': 1, 'method': 'thread/start'})
-        self.bridge.outgoing({'id': 1, 'result': {'thread': {'id': 'exact-session'}}})
+        self.bridge.outgoing({'id': 1, 'result': {'thread': {'id': 'exact-session', 'cwd': str(self.workspace)}}})
+
+    def test_codex_workspace_guards_canonical_aliases_and_membership(self):
+        alias = self.workspace / '.'
+        start = {'id': 30, 'method': 'thread/start', 'params': {'cwd': str(alias)}}
+        self.assertIsNone(self.bridge.incoming(start))
+        self.assertEqual(Path(start['params']['cwd']).resolve(), self.workspace.resolve())
+        foreign = self.workspace.parent / 'foreign-workspace'
+        rejected = self.bridge.incoming({'id': 31, 'method': 'thread/start',
+                                         'params': {'cwd': str(foreign)}})
+        self.assertEqual(rejected['error']['code'], -32602)
+        self.assertIn('exact-session', self.bridge.memberships[0])
+        unverified = self.bridge.incoming({'id': 32, 'method': 'turn/start',
+                                           'params': {'threadId': 'unverified', 'input': []}})
+        self.assertEqual(unverified['error']['code'], -32602)
+
+    def test_codex_direct_thread_operations_require_verified_membership(self):
+        self.bridge.rejected_threads.add('foreign-session')
+        for method in ('thread/read', 'thread/archive'):
+            rejected = self.bridge.incoming({'id': 40, 'method': method,
+                                             'params': {'threadId': 'foreign-session',
+                                                       'includeTurns': True}})
+            self.assertEqual(rejected['error']['code'], -32602)
+        self.bridge.memberships[0].add('local-session')
+        for method in ('thread/read', 'thread/archive'):
+            direct = {'id': 41, 'method': method,
+                      'params': {'threadId': 'local-session', 'includeTurns': True}}
+            self.assertIsNone(self.bridge.incoming(direct))
+
+    def test_attached_codex_c_path_and_separator_are_safe(self):
+        self.assertEqual(_validate_native_workspace_args(
+            'codex', self.workspace.resolve(), ['-C' + str(self.workspace)]),
+            ['-C' + str(self.workspace.resolve())])
+        self.assertEqual(_validate_native_workspace_args(
+            'codex', self.workspace.resolve(), ['--', '-C/foreign']),
+            ['--', '-C/foreign'])
+
+    def test_claude_resume_requires_exact_project_transcript_provenance(self):
+        sid = '12345678-abcd-ef01-2345-678901234567'
+        config_dir = self.workspace / 'claude-config'
+        project = config_dir / 'projects' / _claude_project_key(self.workspace)
+        project.mkdir(parents=True)
+        transcript = project / (sid + '.jsonl')
+        transcript.write_text(json.dumps({'sessionId': sid, 'cwd': str(self.workspace.resolve())}) + '\n')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(config_dir)}):
+            self.assertTrue(_claude_transcript_verified(self.workspace, sid))
+            self.assertEqual(_validate_claude_launch(self.workspace, ['--resume=' + sid]), ('resume', sid))
+            self.assertEqual(_validate_claude_launch(self.workspace, ['-r=' + sid]), ('resume', sid))
+            self.assertEqual(_validate_claude_launch(
+                self.workspace, ['--verbose', '-r', str(transcript.relative_to(self.workspace))]),
+                ('resume', sid))
+            self.assertEqual(_validate_claude_launch(self.workspace, ['--resume', str(transcript)]), ('resume', sid))
+            foreign = self.workspace.parent / 'foreign' / transcript.name
+            foreign.parent.mkdir(exist_ok=True)
+            foreign.write_text(transcript.read_text())
+            with self.assertRaisesRegex(ValueError, 'verified local transcript'):
+                _validate_claude_launch(self.workspace, ['--resume', str(foreign)])
+            link = self.workspace / 'alias.jsonl'
+            link.symlink_to(transcript)
+            with self.assertRaisesRegex(ValueError, 'verified local transcript'):
+                _validate_claude_launch(self.workspace, ['-r', str(link)])
+            with self.assertRaisesRegex(ValueError, 'verified local transcript'):
+                _validate_claude_launch(self.workspace, ['--resume', 'foreign-12345678'])
+            transcript.write_text(json.dumps({'sessionId': sid, 'cwd': str(self.workspace.parent)}) + '\n')
+            self.assertFalse(_claude_transcript_verified(self.workspace, sid))
+
+    def test_claude_project_key_preserves_underscores_and_spaces_as_separators(self):
+        workspace = self.workspace / 'project_with_under score'
+        workspace.mkdir()
+        config_dir = workspace / 'claude-config'
+        project = config_dir / 'projects' / _claude_project_key(workspace)
+        project.mkdir(parents=True)
+        sid = '87654321-abcd-ef01-2345-678901234567'
+        transcript = project / (sid + '.jsonl')
+        transcript.write_text(json.dumps({'sessionId': sid, 'cwd': str(workspace)}) + '\n')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(config_dir)}):
+            self.assertEqual(_claude_project_key(workspace), str(workspace.resolve()).replace('/', '-').replace('_', '-').replace(' ', '-'))
+            self.assertTrue(_claude_transcript_verified(workspace, sid))
+
+    def test_claude_transcript_accepts_config_ancestor_alias_but_not_child_alias(self):
+        sid = 'abcdefab-cdef-abcd-efab-cdefabcdefab'
+        real_root = self.workspace / 'claude-root'
+        alias_parent = self.workspace / 'ancestor-alias'
+        alias_parent.symlink_to(self.workspace, target_is_directory=True)
+        config_dir = real_root / 'config'
+        project = config_dir / 'projects' / _claude_project_key(self.workspace)
+        project.mkdir(parents=True)
+        transcript = project / (sid + '.jsonl')
+        transcript.write_text(json.dumps({'sessionId': sid, 'cwd': str(self.workspace)}) + '\n')
+        aliased_config = alias_parent / 'claude-root' / 'config'
+        aliased_transcript = aliased_config / 'projects' / project.name / transcript.name
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(aliased_config)}):
+            self.assertTrue(_claude_transcript_verified(self.workspace, sid))
+            self.assertEqual(_validate_claude_launch(
+                self.workspace, ['--resume', str(aliased_transcript)]), ('resume', sid))
+            child_alias = config_dir / 'projects-alias'
+            child_alias.symlink_to(config_dir / 'projects', target_is_directory=True)
+            rejected = child_alias / project.name / transcript.name
+            with self.assertRaisesRegex(ValueError, 'verified local transcript'):
+                _validate_claude_launch(self.workspace, ['--resume', str(rejected)])
+
+    def test_claude_transcript_selector_normalizes_but_preserves_fork_intent_and_tail(self):
+        parent = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        config_dir = self.workspace / 'claude-config'
+        project = config_dir / 'projects' / _claude_project_key(self.workspace)
+        project.mkdir(parents=True)
+        transcript = project / (parent + '.jsonl')
+        transcript.write_text(json.dumps({'sessionId': parent, 'cwd': str(self.workspace)}) + '\n')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(config_dir)}):
+            for args in (
+                    ['--fork-session', '--resume', str(transcript), '--init-only', '--', 'prompt'],
+                    ['--resume', str(transcript), '--fork-session', '--init-only', '--', 'prompt'],
+                    ['-r=' + str(transcript), '--fork-session', '--init-only', '--', 'prompt'],
+                    ['-r=' + parent, '--fork-session', '--init-only', '--', 'prompt']):
+                normalized, mode, selector = _normalize_claude_launch(self.workspace, args)
+                self.assertEqual(mode, 'fork')
+                self.assertEqual(selector, parent)
+                if args[0] == '--fork-session':
+                    expected = ['--fork-session', '--resume', parent, '--init-only', '--', 'prompt']
+                elif args[0] == '--resume':
+                    expected = ['--resume', parent, '--fork-session', '--init-only', '--', 'prompt']
+                else:
+                    expected = ['--resume=' + parent, '--fork-session', '--init-only', '--', 'prompt']
+                self.assertEqual(normalized, expected)
+                self.assertIn('--fork-session', normalized)
+                self.assertIn('--init-only', normalized)
+                self.assertEqual(normalized[normalized.index('--') + 1:], ['prompt'])
+                self.assertTrue(any(parent in item for item in normalized))
+
+            with self.assertRaisesRegex(ValueError, 'conflicting session selectors'):
+                _normalize_claude_launch(self.workspace, ['--resume', parent,
+                                                          '--resume', 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'])
+
+    def test_claude_fork_hook_records_verified_source_and_destination(self):
+        parent = '11111111-2222-3333-4444-555555555555'
+        child = '66666666-7777-8888-9999-aaaaaaaaaaaa'
+        config_dir = self.workspace / 'claude-config'
+        project = config_dir / 'projects' / _claude_project_key(self.workspace)
+        project.mkdir(parents=True)
+        for session in (parent, child):
+            (project / (session + '.jsonl')).write_text(
+                json.dumps({'sessionId': session, 'cwd': str(self.workspace)}) + '\n')
+        state = NativeState(self.workspace / '.tinkertom/native/claude', self.workspace, 'claude')
+        reference = state.pending_launch_reference()
+        env = {'CLAUDE_CONFIG_DIR': str(config_dir), 'TINKERTOM_SESSION_REF': reference,
+               'TINKERTOM_NATIVE_EXPECTED_MODE': 'fork',
+               'TINKERTOM_NATIVE_EXPECTED_SESSION': parent,
+               'TINKERTOM_NATIVE_EXPECTED_SOURCE': parent}
+        with patch.dict(os.environ, env, clear=False):
+            result = handle({'hook_event_name': 'SessionStart', 'session_id': child,
+                             'cwd': str(self.workspace), 'source': 'resume',
+                             'transcript_path': str(project / (child + '.jsonl'))},
+                            state, self.config, self.workspace, 'claude')
+        self.assertIn('hookSpecificOutput', result)
+        identity = state.read()['identity']
+        self.assertEqual(identity['launch_mode'], 'fork')
+        self.assertEqual(identity['requested_source'], parent)
+        self.assertEqual(identity['destination_session'], child)
+        # Subsequent Claude hooks omit fork source; the verified child
+        # identity recorded at SessionStart is sufficient for admission.
+        with patch.dict(os.environ, env, clear=False):
+            self.assertIsNone(handle({'hook_event_name': 'UserPromptSubmit',
+                                      'session_id': child, 'prompt': 'continue'},
+                                     state, self.config, self.workspace, 'claude'))
+            blocked = handle({'hook_event_name': 'UserPromptSubmit',
+                              'session_id': parent, 'prompt': 'wrong session'},
+                             state, self.config, self.workspace, 'claude')
+        self.assertEqual(blocked['decision'], 'block')
+
+    def test_claude_fork_session_start_allows_missing_local_destination_only(self):
+        parent = '11111111-2222-3333-4444-555555555555'
+        child = '66666666-7777-8888-9999-aaaaaaaaaaaa'
+        config_dir = self.workspace / 'claude-config'
+        project = config_dir / 'projects' / _claude_project_key(self.workspace)
+        project.mkdir(parents=True)
+        (project / (parent + '.jsonl')).write_text(
+            json.dumps({'sessionId': parent, 'cwd': str(self.workspace)}) + '\n')
+        state = NativeState(self.workspace / '.tinkertom/native/claude', self.workspace, 'claude')
+
+        def start(event, expected_source=parent):
+            env = {'CLAUDE_CONFIG_DIR': str(config_dir),
+                   'TINKERTOM_NATIVE_EXPECTED_MODE': 'fork',
+                   'TINKERTOM_NATIVE_EXPECTED_SESSION': parent,
+                   'TINKERTOM_NATIVE_EXPECTED_SOURCE': expected_source}
+            with patch.dict(os.environ, env, clear=False):
+                return _session_identity(event, state, self.workspace.resolve(), 'claude')[0]
+
+        destination = project / (child + '.jsonl')
+        accepted = start({'hook_event_name': 'SessionStart', 'session_id': child,
+                          'cwd': str(self.workspace), 'source': 'resume',
+                          'transcript_path': str(destination)})
+        self.assertTrue(accepted)
+        self.assertFalse(destination.exists())
+
+        foreign = self.workspace.parent / 'foreign' / destination.name
+        self.assertFalse(start({
+            'hook_event_name': 'SessionStart', 'session_id': child,
+            'cwd': str(self.workspace), 'source': 'resume',
+            'transcript_path': str(foreign)}))
+        alias = config_dir / 'projects-alias'
+        alias.symlink_to(config_dir / 'projects', target_is_directory=True)
+        self.assertFalse(start({
+            'hook_event_name': 'SessionStart', 'session_id': child,
+            'cwd': str(self.workspace), 'source': 'resume',
+            'transcript_path': str(alias / project.name / destination.name)}))
+        for event in (
+                {'hook_event_name': 'SessionStart', 'session_id': 'not-a-uuid',
+                 'cwd': str(self.workspace), 'source': 'resume',
+                 'transcript_path': str(project / 'not-a-uuid.jsonl')},
+                {'hook_event_name': 'SessionStart', 'session_id': child,
+                 'cwd': str(self.workspace), 'source': 'clear',
+                 'transcript_path': str(destination)},
+                {'hook_event_name': 'SessionStart', 'session_id': child,
+                 'cwd': str(self.workspace.parent), 'source': 'resume',
+                 'transcript_path': str(destination)},
+        ):
+            self.assertFalse(start(event))
+        self.assertFalse(start({
+            'hook_event_name': 'SessionStart', 'session_id': child,
+            'cwd': str(self.workspace), 'source': 'resume',
+            'transcript_path': str(destination)}, expected_source='22222222-3333-4444-5555-666666666666'))
+        self.assertFalse(start({
+            'hook_event_name': 'SessionStart', 'session_id': child,
+            'source': 'resume'}))
+        self.assertFalse(start({
+            'hook_event_name': 'SessionStart', 'session_id': child,
+            'cwd': str(self.workspace), 'source': 'resume',
+            'transcript_path': str(project / (parent + '.jsonl'))}))
+
+    def test_codex_activation_requires_local_cwd_and_exact_resume_id(self):
+        bridge = CodexBridge([], self.workspace, {}, self.state, self.config)
+        bridge.incoming({'id': 33, 'method': 'thread/start'})
+        missing = {'id': 33, 'result': {'thread': {'id': 'missing-cwd'}}}
+        self.assertTrue(bridge.outgoing(missing))
+        self.assertIn('workspace', missing['error']['message'])
+        self.assertIsNone(bridge.active)
+        bridge.incoming({'id': 34, 'method': 'thread/resume',
+                         'params': {'threadId': 'wanted'}})
+        wrong = {'id': 34, 'result': {'thread': {'id': 'other', 'cwd': str(self.workspace)}}}
+        self.assertTrue(bridge.outgoing(wrong))
+        self.assertIn('different thread', wrong['error']['message'])
+        self.assertIsNone(bridge.active)
+
+    def test_codex_validates_nested_environments_and_normalizes_relative_paths(self):
+        message = {'id': 35, 'method': 'thread/start', 'params': {
+            'cwd': '.', 'runtimeWorkspaceRoots': ['nested'],
+            'environments': [{'environmentId': 'local', 'cwd': 'nested',
+                              'runtimeWorkspaceRoots': ['.']} ]}}
+        self.assertIsNone(self.bridge.incoming(message))
+        self.assertEqual(message['params']['cwd'], str(self.workspace.resolve()))
+        self.assertEqual(message['params']['runtimeWorkspaceRoots'], [str((self.workspace / 'nested').resolve())])
+        self.assertEqual(message['params']['environments'][0]['cwd'], str((self.workspace / 'nested').resolve()))
+        bad = {'id': 36, 'method': 'turn/start', 'params': {
+            'threadId': 'exact-session', 'environments': [{'cwd': '../foreign'}]}}
+        self.assertEqual(self.bridge.incoming(bad)['error']['code'], -32602)
+
+    def test_codex_validates_nested_activation_response_and_settings_membership(self):
+        bridge = CodexBridge([], self.workspace, {}, self.state, self.config)
+        bridge.incoming({'id': 37, 'method': 'thread/start'})
+        response = {'id': 37, 'result': {'cwd': str(self.workspace),
+                   'runtimeWorkspaceRoots': [str(self.workspace)],
+                   'environments': [{'cwd': str(self.workspace),
+                                     'runtimeWorkspaceRoots': [str(self.workspace)]}],
+                   'thread': {'id': 'nested-session', 'cwd': str(self.workspace)}}}
+        self.assertTrue(bridge.outgoing(response))
+        settings = {'id': 38, 'method': 'thread/settings/update',
+                    'params': {'threadId': 'nested-session', 'environments': [
+                        {'cwd': '.', 'runtimeWorkspaceRoots': ['.']}]}}
+        self.assertIsNone(bridge.incoming(settings))
+        self.assertEqual(settings['params']['environments'][0]['cwd'], str(self.workspace.resolve()))
+        foreign = {'id': 39, 'method': 'turn/settings/update',
+                   'params': {'threadId': 'not-admitted'}}
+        self.assertEqual(bridge.incoming(foreign)['error']['code'], -32602)
+
+    def test_codex_rejected_activation_restores_last_known_thread(self):
+        bridge = CodexBridge([], self.workspace, {}, self.state, self.config)
+        bridge.incoming({'id': 41, 'method': 'thread/start'})
+        bridge.outgoing({'id': 41, 'result': {'thread': {'id': 'stable', 'cwd': str(self.workspace)}}})
+        bridge.incoming({'id': 42, 'method': 'thread/start'})
+        invalid = {'id': 42, 'result': {'thread': {'id': 'foreign', 'cwd': str(self.workspace.parent)}}}
+        self.assertTrue(bridge.outgoing(invalid))
+        self.assertEqual(bridge.active, 'stable')
 
     def test_lowercase_provider_shortcuts_and_provider_flags(self):
         with patch('tinkertom.native.run_native', return_value=0) as run:
             for provider in ('codex', 'claude'):
                 self.assertEqual(main(['-C', str(self.workspace), provider, '--model', 'example', 'resume', '--last']), 0)
-                run.assert_called_with(self.workspace, provider, ['--model', 'example', 'resume', '--last'])
+                run.assert_called_with(self.workspace.resolve(), provider, ['--model', 'example', 'resume', '--last'])
                 self.assertEqual(main(['-C', str(self.workspace), provider, '--', 'pentest', '--model', 'example']), 0)
-                run.assert_called_with(self.workspace, provider, ['--', 'pentest', '--model', 'example'])
+                run.assert_called_with(self.workspace.resolve(), provider, ['--', 'pentest', '--model', 'example'])
             self.assertEqual(main(['-C', str(self.workspace)]), 0)
-            run.assert_called_with(self.workspace, 'codex', [])
+            run.assert_called_with(self.workspace.resolve(), 'codex', [])
             self.assertEqual(main(['-C', str(self.workspace), provider, '--tt-coordinator-edits', '--model', 'example']), 0)
-            run.assert_called_with(self.workspace, provider, ['--tt-coordinator-edits', '--model', 'example'])
+            run.assert_called_with(self.workspace.resolve(), provider, ['--tt-coordinator-edits', '--model', 'example'])
 
     def test_coordinator_policy_defaults_strict_and_opt_in_is_consumed(self):
         self.assertFalse(self.config.coordinator_edits)
@@ -136,17 +422,27 @@ class NativeTests(unittest.TestCase):
         # Wrapper flags are removed before this function; the effective
         # config, not a forwarded CLI argument, expresses standard mode.
         self.assertEqual(codex_start_permissions(Config().validate(), []),
-                         {'approvalPolicy': 'never', 'sandbox': 'workspace-write', 'model': 'gpt-daybreak-blue-latest'})
+                         {'approvalPolicy': 'never', 'sandbox': 'workspace-write', 'model': 'gpt-6.2-sol',
+                          'config': {'model_reasoning_effort': 'xhigh'}})
         for args in (['--sandbox', 'read-only'], ['-sworkspace-write'], ['--ask-for-approval=on-request'],
                      ['--approve-for-me'], ['-c', 'sandbox_mode="read-only"'],
                      ['--config=approval_policy="on-request"'], ['-cpermissions.default="readonly"']):
-            self.assertEqual(codex_start_permissions(config, args), {'model': 'gpt-daybreak-blue-latest'}, args)
+            self.assertEqual(codex_start_permissions(config, args), {'model': 'gpt-6.2-sol',
+                                                                     'config': {'model_reasoning_effort': 'xhigh'}}, args)
         for args in (['--model', 'chosen'], ['--model=chosen'], ['-m', 'chosen'], ['-mchosen'],
                      ['-c', 'model="chosen"']):
             self.assertEqual(codex_start_permissions(config, args),
                              {'approvalPolicy': 'never', 'sandbox': 'danger-full-access'}, args)
         for args in (['--profile', 'work'], ['-pwork']):
             self.assertIsNone(codex_start_permissions(config, args), args)
+        self.assertEqual(codex_start_permissions(Config(codex_native_model='custom').validate(), []),
+                         {'approvalPolicy': 'never', 'sandbox': 'workspace-write', 'model': 'custom'})
+        self.assertEqual(codex_start_permissions(
+            Config(codex_native_model='custom', rubber_duck_profile='authorized_security').validate(), []),
+                         {'approvalPolicy': 'never', 'sandbox': 'workspace-write', 'model': 'custom'})
+        self.assertEqual(codex_start_permissions(Config(rubber_duck_profile='authorized_security').validate(), []),
+                         {'approvalPolicy': 'never', 'sandbox': 'workspace-write',
+                          'model': 'gpt-daybreak-blue-latest'})
         bridge = CodexBridge([], self.workspace, {}, self.state, config, start_permissions=policy)
         start = {'id': 100, 'method': 'thread/start', 'params': {
             'approvalPolicy': 'on-request', 'sandbox': 'workspace-write', 'permissions': None, 'model': 'chosen'}}
@@ -161,6 +457,52 @@ class NativeTests(unittest.TestCase):
             bridge.incoming(message)
             self.assertEqual(message['params']['approvalPolicy'], 'on-request')
             self.assertEqual(message['params']['sandbox'], 'read-only')
+
+    def test_thread_start_effort_config_does_not_override_request_selection(self):
+        policy = codex_start_permissions(Config().validate(), [])
+        bridge = CodexBridge([], self.workspace, {}, self.state, Config().validate(), start_permissions=policy)
+        explicit_model = {'id': 102, 'method': 'thread/start', 'params': {'model': 'chosen'}}
+        bridge.incoming(explicit_model)
+        self.assertEqual(explicit_model['params']['model'], 'chosen')
+        self.assertNotIn('config', explicit_model['params'])
+        different_with_config = {'id': 1021, 'method': 'thread/start',
+                                 'params': {'model': 'chosen', 'config': {'unrelated_key': 'kept'}}}
+        bridge.incoming(different_with_config)
+        self.assertEqual(different_with_config['params']['config'], {'unrelated_key': 'kept'})
+        explicit_config = {'id': 103, 'method': 'thread/start',
+                           'params': {'config': {'model_reasoning_effort': 'low'}}}
+        bridge.incoming(explicit_config)
+        self.assertEqual(explicit_config['params']['config'], {'model_reasoning_effort': 'low'})
+        turn = {'id': 104, 'method': 'turn/start', 'params': {'threadId': 'other',
+                                                               'config': {'model_reasoning_effort': 'low'}}}
+        bridge.incoming(turn)
+        self.assertEqual(turn['params']['config'], {'model_reasoning_effort': 'low'})
+
+    def test_thread_start_sol_default_merges_unrelated_config_and_mcp_binding(self):
+        policy = codex_start_permissions(Config().validate(), [])
+        mcp_args = ['-m', 'tinkertom', '--__tinkertom-session-ref', 'launch-ref']
+        bridge = CodexBridge([], self.workspace, {}, self.state, Config().validate(),
+                             start_permissions=policy, mcp_args=mcp_args)
+        omitted_model = {'id': 104, 'method': 'thread/start', 'params': {
+            'config': {'unrelated_key': 'kept'}}}
+        bridge.incoming(omitted_model)
+        self.assertEqual(omitted_model['params']['model'], 'gpt-6.2-sol')
+        self.assertEqual(omitted_model['params']['config']['model_reasoning_effort'], 'xhigh')
+        self.assertEqual(omitted_model['params']['config']['unrelated_key'], 'kept')
+        start = {'id': 105, 'method': 'thread/start', 'params': {
+            'model': 'gpt-6.2-sol', 'config': {'unrelated_key': 'kept'}}}
+        bridge.incoming(start)
+        self.assertEqual(start['params']['model'], 'gpt-6.2-sol')
+        self.assertEqual(start['params']['config']['model_reasoning_effort'], 'xhigh')
+        self.assertEqual(start['params']['config']['unrelated_key'], 'kept')
+        bound_args = start['params']['config']['mcp_servers.tinkertom.args']
+        self.assertEqual(bound_args[:3], ['-m', 'tinkertom', '--__tinkertom-session-ref'])
+        self.assertTrue(bound_args[3])
+        self.assertNotEqual(bound_args[3], 'launch-ref')
+        null_config = {'id': 106, 'method': 'thread/start', 'params': {
+            'model': 'gpt-6.2-sol', 'config': None}}
+        bridge.incoming(null_config)
+        self.assertEqual(null_config['params']['config']['model_reasoning_effort'], 'xhigh')
 
     def test_structured_rate_failure_waits_and_queues_without_claiming(self):
         with patch('tinkertom.codex_proxy.time.time', return_value=1000):
@@ -204,7 +546,7 @@ class NativeTests(unittest.TestCase):
             schedule(data, 'exact-session', {}, self.config, 1000)
         new_bridge = CodexBridge([], self.workspace, {}, self.state, self.config)
         new_bridge.incoming({'id': 9, 'method': 'thread/resume', 'params': {'threadId': 'exact-session'}})
-        new_bridge.outgoing({'id': 9, 'result': {'thread': {'id': 'exact-session'}}})
+        new_bridge.outgoing({'id': 9, 'result': {'thread': {'id': 'exact-session', 'cwd': str(self.workspace)}}})
         self.assertIsNone(new_bridge.retry(18999))
         new_bridge.incoming({'id': 10, 'method': 'turn/interrupt', 'params': {'threadId': 'exact-session'}})
         self.assertIsNone(new_bridge.retry(20000))
@@ -216,6 +558,44 @@ class NativeTests(unittest.TestCase):
         self.assertIsNone(self.bridge.retry(20000))
         self.assertEqual(self.state.read()['status'], 'waiting')
 
+    def test_interleaved_connections_keep_rate_failure_with_active_thread(self):
+        workspace = self.workspace / 'interleaved'
+        workspace.mkdir()
+        state = NativeState(workspace / '.tinkertom/native/codex', workspace, 'codex')
+        bridge = CodexBridge([], workspace, {}, state, self.config)
+        left, right = 'left-owner', 'right-owner'
+        bridge.incoming({'id': 1, 'method': 'thread/start'}, left)
+        bridge.incoming({'id': 1, 'method': 'thread/start'}, right)
+        cwd = str(workspace)
+        bridge.outgoing({'id': 1, 'result': {'thread': {'id': 'left-thread', 'cwd': cwd}}}, left)
+        bridge.outgoing({'id': 1, 'result': {'thread': {'id': 'right-thread', 'cwd': cwd}}}, right)
+        self.assertEqual(bridge.active, 'right-thread')
+        with patch('tinkertom.codex_proxy.time.time', return_value=1000):
+            bridge.outgoing({'method': 'turn/completed', 'params': {
+                'threadId': 'left-thread',
+                'turn': {'status': 'failed', 'error': {'codexErrorInfo': 'rateLimitExceeded'}}}}, left)
+        records = {item['session_id']: item['status'] for item in state_records(workspace)}
+        self.assertEqual(records, {'left-thread': 'waiting', 'right-thread': 'ready'})
+        self.assertEqual(state.read()['session_id'], 'right-thread')
+        with state.edit_session('left-thread') as data:
+            data['pending_input'] = [{'type': 'text', 'text': 'keep this follow-up'}]
+        left_retry = bridge.retry(now=100000, connection=left)
+        self.assertEqual(left_retry['params']['threadId'], 'left-thread')
+        self.assertEqual(left_retry['params']['input'][-1]['text'], 'keep this follow-up')
+        self.assertIsNone(bridge.retry(now=100000, connection=left))
+        self.assertIsNone(bridge.retry(now=100000, connection=right))
+        self.assertTrue(bridge.session_busy['left-thread'])
+        self.assertFalse(bridge.session_busy['right-thread'])
+        self.assertFalse(bridge.outgoing({'id': left_retry['id'],
+                                          'error': {'message': 'synthetic rejection'}}, left))
+        records = {item['session_id']: item['status'] for item in state_records(workspace)}
+        self.assertEqual(records, {'left-thread': 'blocked', 'right-thread': 'ready'})
+        self.assertEqual(state.read()['session_id'], 'right-thread')
+        self.assertEqual(state.read_session('left-thread')['pending_input'],
+                         [{'type': 'text', 'text': 'keep this follow-up'}])
+        self.assertFalse(bridge.session_busy['left-thread'])
+        self.assertFalse(bridge.session_busy['right-thread'])
+
     def test_resume_restores_each_threads_wait_and_pending_input(self):
         with self.state.edit() as data:
             schedule(data, 'exact-session', {}, self.config, 1000)
@@ -224,11 +604,11 @@ class NativeTests(unittest.TestCase):
         self.assertIsNone(self.bridge.retry(20000))
         self.assertEqual(self.state.read()['status'], 'waiting')
         self.bridge.incoming({'id': 20, 'method': 'thread/resume', 'params': {'threadId': 'other-session'}})
-        self.bridge.outgoing({'id': 20, 'result': {'thread': {'id': 'other-session'}}})
+        self.bridge.outgoing({'id': 20, 'result': {'thread': {'id': 'other-session', 'cwd': str(self.workspace)}}})
         self.assertEqual(self.state.read()['status'], 'ready')
         self.assertIsNone(self.bridge.retry(20000))
         self.bridge.incoming({'id': 21, 'method': 'thread/resume', 'params': {'threadId': 'exact-session'}})
-        self.bridge.outgoing({'id': 21, 'result': {'thread': {'id': 'exact-session'}}})
+        self.bridge.outgoing({'id': 21, 'result': {'thread': {'id': 'exact-session', 'cwd': str(self.workspace)}}})
         retry = self.bridge.retry(19000)
         self.assertEqual(retry['params']['threadId'], 'exact-session')
         self.assertEqual(retry['params']['input'][-1]['text'], 'Keep this follow-up')
@@ -256,7 +636,7 @@ class NativeTests(unittest.TestCase):
             schedule(data, 'exact-session', {}, self.config, 1000)
             data['status'] = 'resuming'
         self.bridge.incoming({'id': 12, 'method': 'thread/resume', 'params': {'threadId': 'exact-session'}})
-        self.bridge.outgoing({'id': 12, 'result': {'thread': {'id': 'exact-session'}}})
+        self.bridge.outgoing({'id': 12, 'result': {'thread': {'id': 'exact-session', 'cwd': str(self.workspace)}}})
         self.assertIsNone(self.bridge.retry(18999))
         self.assertEqual(self.bridge.retry(19000)['params']['threadId'], 'exact-session')
 
@@ -511,7 +891,7 @@ class NativeTests(unittest.TestCase):
         native = mcp_config(self.workspace, config_path, 'codex',
                             'authorized_security', managed=True)
         self.assertEqual(native['args'][-7:], [
-            '--__tinkertom-config', str(config_path),
+            '--__tinkertom-config', str(config_path.resolve()),
             '--__tinkertom-provider', 'codex',
             '--__tinkertom-profile', 'authorized_security',
             '--__tinkertom-managed'])
@@ -559,7 +939,7 @@ class NativeTests(unittest.TestCase):
             flags, _ = claude_settings(self.state.directory, self.workspace, config, [], tool_search='auto')
             written = json.loads(Path(flags[1]).read_text())
             self.assertEqual(written['env']['TINKERTOM_COMMAND_COMPRESSION'], '1' if enabled else '0')
-            self.assertEqual(written['hooks']['PreToolUse'][-1]['matcher'], 'Bash')
+            self.assertEqual(written['hooks']['PreToolUse'][-1]['matcher'], '.*')
 
     def test_codex_mcp_auto_approval_is_opt_in_and_exact(self):
         default = codex_settings(self.workspace)
@@ -639,7 +1019,7 @@ class CodexLaunchTests(unittest.IsolatedAsyncioTestCase):
                         patch('tinkertom.native.subprocess.Popen', return_value=ui) as launch:
                     self.assertEqual(await codex_ui('codex', extra, workspace, Config().validate(), {}, state, 0), 0)
                 command = launch.call_args.args[0]
-                self.assertNotIn('gpt-daybreak-blue-latest', command)
+                self.assertNotIn('gpt-6.2-sol', command)
                 self.assertEqual(command[-len(extra):], extra)
                 self.assertIn('approval_policy="never"', calls[0])
                 self.assertIn('sandbox_mode="workspace-write"', calls[0])
@@ -659,7 +1039,7 @@ class CodexLaunchTests(unittest.IsolatedAsyncioTestCase):
                     patch('tinkertom.native.subprocess.Popen', return_value=ui) as launch:
                 self.assertEqual(await codex_ui('codex', extra, workspace, Config().validate(), {}, state, 0), 0)
             command = launch.call_args.args[0]
-            self.assertEqual(command[command.index('--model') + 1], 'gpt-daybreak-blue-latest')
+            self.assertEqual(command[command.index('--model') + 1], 'gpt-6.2-sol')
             self.assertEqual(command[-len(extra):], extra)
             self.assertNotIn('approval_policy="never"', calls[0])
             self.assertFalse(any('sandbox_mode=' in arg for arg in calls[0]))
@@ -667,6 +1047,84 @@ class CodexLaunchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BridgeTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fork_preflight_rejects_foreign_source_without_forwarding(self):
+        with tempfile.TemporaryDirectory(prefix='tt-fork-provenance-') as directory:
+            workspace = Path(directory)
+            requests = []
+            state = NativeState(workspace / '.tinkertom/native/codex')
+            bridge = CodexBridge([], workspace, suite_environment(), state,
+                                 Config(reset_buffer_seconds=0).validate())
+
+            class Upstream:
+                async def send(self, frame):
+                    requests.append(json.loads(frame))
+
+            foreign = {'id': 1, 'method': 'thread/fork',
+                       'params': {'threadId': 'foreign-source', 'cwd': str(workspace)}}
+            pending = asyncio.create_task(bridge._validate_direct_selection(foreign, 0, Upstream()))
+            while not requests:
+                await asyncio.sleep(0)
+            preflight = requests.pop()
+            self.assertEqual(preflight['method'], 'thread/read')
+            self.assertEqual(preflight['params']['threadId'], 'foreign-source')
+            bridge.outgoing({'id': preflight['id'], 'result': {'thread': {
+                'id': 'foreign-source', 'cwd': str(workspace.parent / 'foreign')}}}, 0)
+            self.assertIn('outside the active workspace', await pending)
+            self.assertEqual(requests, [])
+            self.assertIn('foreign-source', bridge.rejected_threads)
+
+    async def test_fork_preflight_allows_local_source(self):
+        with tempfile.TemporaryDirectory(prefix='tt-fork-provenance-') as directory:
+            workspace = Path(directory)
+            requests = []
+            state = NativeState(workspace / '.tinkertom/native/codex')
+            bridge = CodexBridge([], workspace, suite_environment(), state,
+                                 Config(reset_buffer_seconds=0).validate())
+
+            class Upstream:
+                async def send(self, frame):
+                    requests.append(json.loads(frame))
+
+            fork = {'id': 2, 'method': 'thread/fork',
+                    'params': {'threadId': 'local-source', 'cwd': str(workspace)}}
+            pending = asyncio.create_task(bridge._validate_direct_selection(fork, 0, Upstream()))
+            while not requests:
+                await asyncio.sleep(0)
+            preflight = requests.pop()
+            bridge.outgoing({'id': preflight['id'], 'result': {'thread': {
+                'id': 'local-source', 'cwd': str(workspace)}}}, 0)
+            self.assertIsNone(await pending)
+            self.assertEqual(bridge.memberships[0], {'local-source'})
+
+    async def test_first_direct_mutation_requires_foreign_metadata_and_local_operation_works(self):
+        with tempfile.TemporaryDirectory(prefix='tt-provenance-') as directory:
+            workspace = Path(directory)
+            requests = []
+            state = NativeState(workspace / '.tinkertom/native/codex')
+            bridge = CodexBridge([], workspace, suite_environment(), state,
+                                 Config(reset_buffer_seconds=0).validate())
+            bridge.memberships[0] = {'local-session'}
+
+            class Upstream:
+                async def send(self, frame):
+                    requests.append(json.loads(frame))
+
+            foreign = {'method': 'thread/name/set',
+                       'params': {'threadId': 'foreign-session', 'name': 'must-not-mutate'}}
+            pending = asyncio.create_task(bridge._validate_direct_selection(foreign, 0, Upstream()))
+            while not requests:
+                await asyncio.sleep(0)
+            internal = requests.pop()['id']
+            bridge.outgoing({'id': internal, 'result': {'thread': {
+                'id': 'foreign-session', 'cwd': str(workspace.parent / 'foreign')}}}, 0)
+            self.assertIn('outside the active workspace', await pending)
+            self.assertIn('foreign-session', bridge.rejected_threads)
+
+            local = {'method': 'thread/name/set',
+                     'params': {'threadId': 'local-session', 'name': 'local'}}
+            self.assertIsNone(await bridge._validate_direct_selection(local, 0, Upstream()))
+            self.assertEqual(requests, [])
+
     async def test_picker_connections_share_backend_and_quota_resume(self):
         from websockets.asyncio.client import unix_connect
         from websockets.asyncio.server import unix_serve
@@ -682,7 +1140,7 @@ class BridgeTransportTests(unittest.IsolatedAsyncioTestCase):
                     requests.append(d)
                     method = d.get('method')
                     if method in {'thread/start', 'thread/resume'}:
-                        await client.send(json.dumps({'id': d['id'], 'result': {'thread': {'id': 'wire-session'}}}))
+                        await client.send(json.dumps({'id': d['id'], 'result': {'thread': {'id': 'wire-session', 'cwd': str(workspace)}}}))
                     elif method == 'turn/start':
                         turns += 1
                         await client.send(json.dumps({'id': d['id'], 'result': {}}))
@@ -818,7 +1276,7 @@ class NativeTerminalTests(unittest.TestCase):
                     self.assertNotIn(b'Task for claude:', transcript)
                     calls = [json.loads(line) for line in (workspace / 'native-calls.jsonl').read_text().splitlines()]
                     self.assertEqual(len(calls), 2)
-                    self.assertEqual(calls[0]['cwd'], directory)
+                    self.assertEqual(calls[0]['cwd'], str(workspace.resolve()))
                     self.assertGreaterEqual(calls[1]['at'] - calls[0]['at'], 1)
                     retry = calls[1]['argv']
                     self.assertIn('--resume', retry)

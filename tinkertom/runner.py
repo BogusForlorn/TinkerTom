@@ -184,6 +184,10 @@ by the supervisor. Never claim completion just to stop the loop.
     def loop(self, state: dict) -> str:
         config = Config(**state["config"]).validate()
         while True:
+            # Validate before reading the checkpoint or creating any provider
+            # attempt artifacts.  This prevents planted aliases from routing
+            # output into another task's subtree.
+            self.store.validate_task_artifacts(self.task_id)
             if self.stopped():
                 self.transition(state, "paused", "Stopped; session and checkpoint preserved")
                 return "paused"
@@ -220,8 +224,21 @@ by the supervisor. Never claim completion just to stop the loop.
                 state["session_id"] = session_id
                 self.store.save(state)
 
-            environment = dict(provider_environment(config.provider, config.permissions), TINKERTOM_TASK_DIR=str(self.directory), TINKERTOM_ATTEMPT=attempt,
-                               TINKERTOM_MANAGED="1", TINKERTOM_PROVIDER=config.provider, TINKERTOM_RTK=str(int(config.rtk)), TINKERTOM_HEADROOM=str(int(config.headroom)))
+            task_config = self.directory / "config.json"
+            atomic_write(task_config, json.dumps(config.to_dict()))
+            environment = provider_environment(config.provider, config.permissions)
+            # A headless child must use this task's context even when the
+            # supervisor inherited another project's native/helper variables.
+            for key in ("TINKERTOM_CONFIG_PATH", "TINKERTOM_NATIVE_DIR", "TINKERTOM_NATIVE_WORKSPACE", "TINKERTOM_TASK_DIR",
+                        "TINKERTOM_PROVIDER", "TINKERTOM_PROFILE", "TINKERTOM_HELPER",
+                        "TINKERTOM_MANAGED", "TINKERTOM_ATTEMPT", "TINKERTOM_RTK",
+                        "TINKERTOM_HEADROOM", "TINKERTOM_COMMAND_COMPRESSION",
+                        "TINKERTOM_SESSION_REF", "TINKERTOM_SESSION_UNRESOLVED", "TINKERTOM_NATIVE_SESSION_ID"):
+                environment.pop(key, None)
+            environment.update(TINKERTOM_CONFIG_PATH=str(task_config), TINKERTOM_TASK_DIR=str(self.directory),
+                               TINKERTOM_ATTEMPT=attempt, TINKERTOM_MANAGED="1",
+                               TINKERTOM_PROVIDER=config.provider, TINKERTOM_PROFILE=config.rubber_duck_profile,
+                               TINKERTOM_RTK=str(int(config.rtk)), TINKERTOM_HEADROOM=str(int(config.headroom)))
             environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
             argv = command(config, state.get("session_id"))
             from .native import claude_compaction_environment, codex_settings, mcp_config
@@ -313,6 +330,9 @@ by the supervisor. Never claim completion just to stop the loop.
             self.transition(state, "pending", "Continuing unfinished work")
 
     def verify(self, state: dict, config: Config, log_dir: Path) -> bool:
+        # Re-check immediately before launching a verifier.  The task tree may
+        # have been modified while the provider was running.
+        self.store.validate_task_artifacts(self.task_id)
         for index, cmd in enumerate(config.verify):
             path = log_dir / f"verify-{index + 1}"
             result = self.execute(["/bin/sh", "-c", cmd], cwd=self.store.workspace, prompt="", log_dir=path,

@@ -4,6 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from tinkertom.config import Config
+from tinkertom.agents import eligible_copilot_fallback
 from tinkertom.providers import Events, Outcome, command, copilot_command, parse_report, reset_time
 
 
@@ -112,6 +113,73 @@ class ProviderTests(unittest.TestCase):
                 out = Outcome()
                 out.failure(text, 1000)
                 self.assertEqual(out.error_kind, kind)
+
+    def test_claude_error_classification_ignores_unrelated_metadata(self):
+        events = Events("claude", lambda: 1000)
+        events.feed(json.dumps({"type": "assistant", "error": "HTTP 503 service unavailable",
+                                "cwd": "billing quota 403"}))
+        self.assertEqual(events.outcome.error_kind, "transient")
+        self.assertIn("HTTP 503", events.outcome.error)
+        self.assertNotIn("billing quota 403", events.outcome.error)
+
+    def test_claude_billing_error_keeps_actual_structured_diagnostics(self):
+        events = Events("claude", lambda: 1000)
+        events.feed(json.dumps({"type": "assistant", "error": {
+            "api_error_status": 403, "api_error_code": "oauth_not_allowed_for_organization",
+            "message": "payment past due"}, "cwd": "irrelevant"}))
+        self.assertEqual(events.outcome.error_kind, "fatal")
+        self.assertIn("payment past due", events.outcome.error)
+        self.assertNotIn("irrelevant", events.outcome.error)
+
+    def test_claude_prior_blocking_evidence_survives_generic_terminal_error(self):
+        cases = [
+            ('{"type":"assistant","error":"403 payment past due"}',
+             '401 authentication failed'),
+            ('{"type":"assistant","error":"subscription has ended"}',
+             '401 authentication failed'),
+            ('{"type":"assistant","error":"policy refusal: cannot help"}',
+             '401 authentication failed'),
+            (json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+                "status": "rejected", "resetsAt": 1005}}), '401 authentication failed'),
+        ]
+        for first, terminal in cases:
+            with self.subTest(first=first):
+                events = Events("claude", lambda: 1000)
+                events.feed(first)
+                events.feed(json.dumps({"type": "result", "is_error": True, "result": terminal}))
+                self.assertFalse(events.outcome.success)
+                self.assertTrue(events.outcome.fallback_blocked)
+                self.assertFalse(eligible_copilot_fallback(events.outcome))
+                self.assertNotIn("401 authentication failed", events.outcome.error)
+                if "rate_limit_event" in first:
+                    self.assertEqual(events.outcome.error_kind, "rate_limit")
+        self.assertEqual(events.outcome.reset_at, 1005)
+
+    def test_claude_quota_and_unrenewed_subscription_block_copilot_fallback(self):
+        cases = (
+            'HTTP 503 service unavailable: account quota exhausted',
+            'HTTP 503 service unavailable: monthly quota exceeded',
+            '401 unauthorized: subscription has not been renewed',
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                events = Events("claude", lambda: 1000)
+                events.feed(json.dumps({"type": "assistant", "error": text}))
+                self.assertTrue(events.outcome.fallback_blocked)
+                self.assertFalse(events.outcome.rate_limit_seen)
+                self.assertNotEqual(events.outcome.error_kind, "rate_limit")
+                self.assertFalse(eligible_copilot_fallback(events.outcome))
+
+    def test_claude_quota_evidence_sticks_over_generic_terminal_401(self):
+        events = Events("claude", lambda: 1000)
+        events.feed(json.dumps({"type": "assistant", "error":
+                                "quota exceeded for this account"}))
+        events.feed(json.dumps({"type": "result", "is_error": True,
+                                "result": "401 authentication failed"}))
+        self.assertTrue(events.outcome.fallback_blocked)
+        self.assertFalse(events.outcome.rate_limit_seen)
+        self.assertNotIn("401 authentication failed", events.outcome.error)
+        self.assertFalse(eligible_copilot_fallback(events.outcome))
 
     def test_unexpected_cli_arguments_are_not_authentication(self):
         out = Outcome()

@@ -20,6 +20,53 @@ from tinkertom.optimization import deduplicate, headroom_available, headroom_com
 
 
 class SuiteTests(unittest.TestCase):
+    def run_hook_subprocess(self, event, provider):
+        environment = os.environ.copy()
+        environment.update(TINKERTOM_MANAGED="1", TINKERTOM_PROVIDER=provider)
+        result = subprocess.run(
+            [sys.executable, "-m", "tinkertom.hooks"],
+            input=json.dumps(event), text=True, capture_output=True,
+            cwd=Path(__file__).parents[1], env=environment, check=True,
+        )
+        return json.loads(result.stdout) if result.stdout else None
+
+    def test_hook_subprocess_uses_provider_specific_optimization_schema(self):
+        event = {"tool_name": "Bash", "tool_input": {
+            "command": 'ls "directory with spaces" *.py', "timeout": 1000,
+        }}
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider):
+                result = self.run_hook_subprocess(event, provider)
+                output = result["hookSpecificOutput"]
+                self.assertEqual(output["hookEventName"], "PreToolUse")
+                self.assertEqual(output["updatedInput"]["timeout"], 1000)
+                self.assertEqual(shlex.split(output["updatedInput"]["command"])[-2:],
+                                 ["--shell", event["tool_input"]["command"]])
+                if provider == "codex":
+                    self.assertEqual(output["permissionDecision"], "allow")
+                else:
+                    self.assertNotIn("permissionDecision", output)
+
+    def test_hook_subprocess_keeps_compression_disabled_and_publication_denial(self):
+        event = {"tool_name": "Bash", "tool_input": {"command": "git status"}}
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider), patch.dict(os.environ, {"TINKERTOM_COMMAND_COMPRESSION": "0"}):
+                result = self.run_hook_subprocess(event, provider)
+                self.assertIsNone(result)
+
+                denied = self.run_hook_subprocess({
+                    "tool_name": "Bash", "tool_input": {"command": "git push origin main"}
+                }, provider)
+                output = denied["hookSpecificOutput"]
+                self.assertEqual(output["permissionDecision"], "deny")
+                self.assertNotIn("updatedInput", output)
+
+    def test_hook_subprocess_ignores_unsupported_commands_for_both_providers(self):
+        event = {"tool_name": "Bash", "tool_input": {"command": "echo hello"}}
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider):
+                self.assertIsNone(self.run_hook_subprocess(event, provider))
+
     def test_doctor_native_ui_mcp_summary_includes_handover(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = doctor(Path(directory))["native_ui"]["mcp"]

@@ -11,6 +11,9 @@ session = args[args.index('--resume') + 1] if '--resume' in args else 'fake-nati
 
 
 def hook(kind, **fields):
+    if kind == 'SessionStart':
+        fields.setdefault('cwd', os.getcwd())
+        fields.setdefault('source', 'resume' if '--resume' in args else 'startup')
     result = subprocess.run([sys.executable, '-m', 'tinkertom.native_hooks'],
                             input=json.dumps({'hook_event_name': kind, 'session_id': session, **fields}),
                             text=True, capture_output=True, check=True)

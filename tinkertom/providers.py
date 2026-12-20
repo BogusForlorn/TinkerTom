@@ -169,6 +169,30 @@ RATE_PATTERN = re.compile(r"rate[ _-]?limit|usage[ _-]?limit|usageLimitReached|t
 AUTH_PATTERN = re.compile(r"unauthorized|unauthenticated|authenticat(?:e|ion)|oauth|invalid.{0,10}(?:api.?key|token)|not logged in|please (?:log|sign) in|\b401\b|insufficient_quota|credit balance|billing|payment required|dangerously-skip-permissions.{0,60}root|permission denied", re.I)
 SESSION_PATTERN = re.compile(r"(?:session|thread|conversation).{0,60}(?:not found|does not exist|expired)|no (?:conversation|session).{0,30}(?:found|with)", re.I)
 CONTEXT_PATTERN = re.compile(r"context.{0,30}(?:exceeded|full|limit)|prompt is too long|maximum context length", re.I)
+FALLBACK_BLOCK_PATTERN = re.compile(
+    r"billing|credit balance|payment required|payment (?:is )?past due|past due|"
+    r"subscription (?:has )?(?:ended|expired|required)|subscription.{0,30}(?:not|has not|wasn't|was not).{0,10}renewed|"
+    r"(?:quota|capacity).{0,40}(?:exhaust(?:ed|ion)|exceed(?:ed|s)?|reached|depleted|used up)|"
+    r"(?:exhaust(?:ed|ion)|exceed(?:ed|s)?|reached|depleted|used up).{0,40}(?:quota|capacity)|"
+    r"insufficient[_ ]quota|"
+    r"entitlement|not entitled|access denied|forbidden|policy refusal|safety refusal|"
+    r"cannot help|i can(?:not|'t) help|declined request", re.I)
+
+
+def has_fallback_exclusion_evidence(message):
+    """Return whether text contains clear non-transport fallback evidence."""
+    return bool(FALLBACK_BLOCK_PATTERN.search(str(message or "")))
+
+
+def _claude_error_evidence(data):
+    """Classify only Claude's actual error/result fields, not arbitrary metadata."""
+    if not isinstance(data, dict):
+        return data
+    evidence = {}
+    for key in ("error", "errors", "result", "message", "subtype", "api_error_status", "api_error_code"):
+        if key in data:
+            evidence[key] = data[key]
+    return evidence or "Claude CLI reported an error"
 
 
 @dataclass
@@ -182,18 +206,32 @@ class Outcome:
     usage: dict = field(default_factory=dict)
     returncode: int = 0
     interrupted: bool = False
+    fallback_blocked: bool = False
+    rate_limit_seen: bool = False
 
     def failure(self, data, now: float):
         message = data if isinstance(data, str) else json.dumps(data)
-        self.error = message[-12000:]
+        rate_limit = bool(RATE_PATTERN.search(message))
+        blocked = rate_limit or has_fallback_exclusion_evidence(message)
+        # Keep a verified billing/refusal/quota diagnostic readable when a
+        # later terminal event is only a generic transport/auth summary.
+        if not (self.fallback_blocked and not blocked):
+            self.error = message[-12000:]
+        self.fallback_blocked = self.fallback_blocked or blocked
+        self.rate_limit_seen = self.rate_limit_seen or rate_limit
         self.success = False
-        if self.error_kind == "fatal" or AUTH_PATTERN.search(message):
-            self.error_kind = "fatal"
-        elif RATE_PATTERN.search(message):
+        if rate_limit:
             self.error_kind = "rate_limit"
             reset = reset_time(data, now)
             if reset:
                 self.reset_at = max(self.reset_at or 0, reset)
+        elif self.rate_limit_seen and AUTH_PATTERN.search(message) and not FALLBACK_BLOCK_PATTERN.search(message):
+            # Claude can emit a generic authentication summary after its
+            # structured rejected rate-limit event. Preserve the specific
+            # rate-limit outcome and deadline in that terminal case.
+            self.error_kind = "rate_limit"
+        elif self.error_kind == "fatal" or AUTH_PATTERN.search(message):
+            self.error_kind = "fatal"
         elif SESSION_PATTERN.search(message):
             self.error_kind = "session_missing"
         elif CONTEXT_PATTERN.search(message):
@@ -246,7 +284,7 @@ class Events:
                 if info.get("status") == "rejected":
                     out.failure({"type": "rate_limit", **info}, self.now())
             elif kind == "assistant" and data.get("error"):
-                out.failure(data, self.now())
+                out.failure(_claude_error_evidence(data), self.now())
             elif kind == "result":
                 out.final_text = str(data.get("result", ""))[-64000:]
                 out.usage = data.get("usage") or {}
@@ -258,7 +296,7 @@ class Events:
                     if data.get("subtype") == "error_max_turns":
                         out.error_kind = "turn_cap"
                     else:
-                        out.failure(data, self.now())
+                        out.failure(_claude_error_evidence(data), self.now())
                 else:
                     out.success = True
                     out.error = out.error_kind = ""

@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from tinkertom.agents import (_copilot_failure_category, _copilot_token_class,
                               _copilot_remote_flags, _redact_copilot_token, active_config, agent_call, git_snapshot,
-                              git_snapshot_changed, helper_command, helpers_waiting, rubber_duck_route)
+                              git_snapshot_changed, helper_command, helpers_waiting, rubber_duck_route,
+                              eligible_copilot_fallback)
 from tinkertom.beads import beads_call
 from tinkertom.config import Config
 from tinkertom.mcp import TOOLS, available_tools, call as mcp_call, response
@@ -57,7 +58,7 @@ class HelperTests(unittest.TestCase):
     def test_rubber_duck_route_identities_and_loaded_config(self):
         expected = {
             ('codex', 'general'): ('claude', 'opus'),
-            ('claude', 'general'): ('codex', 'gpt-5.6-sol'),
+            ('claude', 'general'): ('codex', 'gpt-6.2-sol'),
             ('codex', 'authorized_security'): ('claude', 'claude-opus-4-6'),
             ('claude', 'authorized_security'): ('codex', 'gpt-daybreak-blue-latest'),
         }
@@ -169,7 +170,7 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(_copilot_remote_flags(str(self.bin / 'copilot'), self.env), ())
 
     def test_opposite_routing_readonly_and_review_cache_tracks_evidence(self):
-        for parent, other, model in [('codex', 'claude', 'opus'), ('claude', 'codex', 'gpt-5.6-sol')]:
+        for parent, other, model in [('codex', 'claude', 'opus'), ('claude', 'codex', 'gpt-6.2-sol')]:
             with self.subTest(parent=parent), patch.dict(os.environ, TINKERTOM_PROVIDER=parent):
                 self.scenario(['review'])
                 source = self.workspace / 'source.py'
@@ -204,6 +205,22 @@ class HelperTests(unittest.TestCase):
                 source.write_text('changed evidence')
                 agent_call('rubber_duck', args, self.workspace)
                 self.assertEqual(len(self.calls()), 2)
+
+    def test_review_cache_rejects_result_alias_to_sibling_artifact(self):
+        self.scenario(['review', 'review'])
+        args = {'proposal': 'Protect cache identity'}
+        value, error = agent_call('rubber_duck', args, self.workspace)
+        self.assertFalse(error, value)
+        directory = next((self.workspace / '.tinkertom/agents').iterdir())
+        foreign = self.workspace / '.tinkertom/agents/project-b-report'
+        foreign.mkdir(parents=True)
+        (foreign / 'result.json').write_text(json.dumps({'status': 'reviewed', 'report': 'PROJECT-B'}))
+        result = directory / 'result.json'
+        result.unlink()
+        result.symlink_to(foreign / 'result.json')
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            agent_call('rubber_duck', args, self.workspace)
+        self.assertEqual(len(self.calls()), 1)
 
     def test_authorized_security_profile_routes_and_persists(self):
         (self.workspace / 'tinkertom.toml').write_text('rubber_duck_profile="authorized_security"\nreset_buffer_seconds=0\nretry_seconds=0.01\n')
@@ -279,7 +296,7 @@ class HelperTests(unittest.TestCase):
                 self.assertGreaterEqual(second['at'] - first['at'], .5)
                 self.assertIn('helper-exact', second['argv'])
                 self.assertIn(model, second['argv'])
-                self.assertEqual(second['cwd'], str(self.workspace))
+                self.assertEqual(second['cwd'], str(self.workspace.resolve()))
                 self.assertIn('tinkertom', ' '.join(second['argv']))
                 if provider == 'claude':
                     self.assertEqual(second['enable_tool_search'], 'auto')
@@ -436,6 +453,23 @@ class HelperTests(unittest.TestCase):
                 agent_call('rubber_duck', {
                     'proposal': 'Review authorized missing CLI', 'force': True}, self.workspace)
         self.assertFalse((self.workspace / 'calls.jsonl').exists())
+
+    def test_copilot_fallback_eligibility_is_specific(self):
+        from tinkertom.providers import Outcome
+        for text in ('401 authentication failed', 'HTTP 503 service unavailable'):
+            with self.subTest(text=text):
+                outcome = Outcome(error=text, error_kind='fatal' if '401' in text else 'transient')
+                self.assertTrue(eligible_copilot_fallback(outcome))
+        for text in ('429 rate limit', '403 payment past due', 'subscription has ended',
+                     'subscription past due', '403 entitlement denied', '403 policy refusal',
+                     '403 unknown failure', 'HTTP 400 bad request', 'HTTP 404 not found'):
+            with self.subTest(text=text):
+                outcome = Outcome(error=text, error_kind='fatal')
+                self.assertFalse(eligible_copilot_fallback(outcome))
+        for text in ('HTTP 400 bad request', 'HTTP 403 forbidden', 'HTTP 404 not found'):
+            with self.subTest(text=text):
+                outcome = Outcome(error=text, error_kind='transient')
+                self.assertFalse(eligible_copilot_fallback(outcome))
 
     def test_successful_refusal_and_claude_parent_never_fallback(self):
         self.scenario(['refusal'])
@@ -647,7 +681,7 @@ class HelperTests(unittest.TestCase):
                 'command': 'make test', 'max_bytes': 512, 'timeout': 14400, 'raw': True}, self.workspace)
         self.assertTrue(error)
         self.assertIn('exit_code: 3', value)
-        compact.assert_called_once_with([], self.workspace, 512, 14400, shell='make test', raw=True,
+        compact.assert_called_once_with([], self.workspace.resolve(), 512, 14400, shell='make test', raw=True,
                                         use_rtk=True, headroom=True)
         with self.assertRaisesRegex(ValueError, 'run timeout must be 1..900'):
             mcp_call('run', {'command': 'true', 'timeout': 901}, self.workspace)
@@ -685,6 +719,16 @@ class HelperTests(unittest.TestCase):
         (directory / 'state.json').write_text(json.dumps({'parent_attempt': 'a', 'status': 'waiting', 'pid': os.getpid()}))
         self.assertTrue(helpers_waiting(self.workspace, 'a'))
         self.assertFalse(helpers_waiting(self.workspace, 'b'))
+        unsafe = self.workspace / '.tinkertom/agents/unsafe'
+        unsafe.mkdir()
+        target = self.workspace / '.tinkertom/agents/target'
+        target.mkdir()
+        (target / 'state.json').write_text(json.dumps({'parent_attempt': 'a', 'status': 'waiting', 'pid': os.getpid()}))
+        (unsafe / 'state.json').symlink_to(target / 'state.json')
+        self.assertTrue(helpers_waiting(self.workspace, 'a'))
+        (directory / 'state.json').unlink()
+        (target / 'state.json').unlink()
+        self.assertFalse(helpers_waiting(self.workspace, 'a'))
         began = time.monotonic()
         outcome = run_process([sys.executable, '-c', 'import time; time.sleep(0.8)'], cwd=self.workspace,
             prompt='', log_dir=self.workspace / 'logs', timeout=.5, stopped=lambda: False,

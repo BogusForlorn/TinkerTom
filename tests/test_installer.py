@@ -277,8 +277,8 @@ class InstallerTests(unittest.TestCase):
                 'test', str(shell)], cwd=project, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = [json.loads(line) for line in result.stdout.splitlines()]
-            self.assertEqual([call['cwd'] for call in calls], [str(project)] * 3)
-            self.assertEqual(calls[0]['args'], ['-C', str(project), 'codex'])
+            self.assertEqual([call['cwd'] for call in calls], [str(project.resolve())] * 3)
+            self.assertEqual(calls[0]['args'], ['-C', str(project.resolve()), 'codex'])
             self.assertEqual(calls[1]['args'], ['claude', '--model', 'sonnet'])
             self.assertEqual(calls[2]['args'], ['codex', '--model', 'example'])
 
@@ -352,19 +352,19 @@ if args[:2] == ['-m', 'venv']:
             self.assertEqual(system.returncode, 0, system.stderr)
             self.assertFalse((root / '.venv').exists())
             calls = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertEqual(calls[-1], [str(root / 'scripts/install-tools.py'), '--platform', 'linux-x86_64', '--system', '--shell', 'zsh'])
+            self.assertEqual(calls[-1], [str((root / 'scripts/install-tools.py').resolve()), '--platform', 'linux-x86_64', '--system', '--shell', 'zsh'])
             normal = subprocess.run([*command, '--no-shell'], env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(normal.returncode, 0, normal.stderr)
             calls = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertIn(['-m', 'venv', str(root / '.venv')], calls)
-            self.assertEqual(calls[-1], [str(root / 'scripts/install-tools.py'), '--platform', 'linux-x86_64', '--shell', 'none'])
+            self.assertIn(['-m', 'venv', str(root.resolve() / '.venv')], calls)
+            self.assertEqual(calls[-1], [str((root / 'scripts/install-tools.py').resolve()), '--platform', 'linux-x86_64', '--shell', 'none'])
             self.assertTrue((root / '.venv/bin/python').exists())
             for system, arch, target in (('Darwin', 'arm64', 'darwin-arm64'), ('Darwin', 'x86_64', 'darwin-x86_64'),
                                          ('Linux', 'aarch64', 'linux-arm64')):
                 result = subprocess.run(command, env=dict(env, TT_TEST_OS=system, TT_TEST_ARCH=arch), capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = [json.loads(line) for line in log.read_text().splitlines()]
-                self.assertEqual(calls[-1], [str(root / 'scripts/install-tools.py'), '--platform', target, '--shell', 'zsh'])
+                self.assertEqual(calls[-1], [str((root / 'scripts/install-tools.py').resolve()), '--platform', target, '--shell', 'zsh'])
             before = log.read_text()
             for system, arch in (('Linux', 'armv7l'), ('MINGW64_NT', 'x86_64')):
                 result = subprocess.run(command, env=dict(env, TT_TEST_OS=system, TT_TEST_ARCH=arch), capture_output=True, text=True, timeout=10)
@@ -471,7 +471,7 @@ if args[:2] == ['-m', 'venv']:
 
             failed, failed_result = run_case('unrecoverable')
             self.assertNotEqual(failed_result.returncode, 0)
-            self.assertIn(str(failed / '.venv/bin/python'), failed_result.stderr)
+            self.assertIn(str(failed.resolve() / '.venv/bin/python'), failed_result.stderr)
             self.assertIn('Python 3.14', failed_result.stderr)
             self.assertRegex(failed_result.stderr, r'python(?:3\.14-venv|3-venv)')
             failed_calls = [json.loads(line) for line in (failed / 'calls.jsonl').read_text().splitlines()]
@@ -512,4 +512,4 @@ if args[:2] == ['-m', 'venv']:
                 'test', str(shell)], cwd=root, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = [json.loads(line) for line in result.stdout.splitlines()]
-            self.assertEqual(calls, [['-C', str(root), 'claude'], ['codex', '--model', 'example']])
+            self.assertEqual(calls, [['-C', str(root.resolve()), 'claude'], ['codex', '--model', 'example']])

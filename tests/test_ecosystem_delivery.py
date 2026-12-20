@@ -212,7 +212,7 @@ class DeliveryTests(unittest.TestCase):
             path.symlink_to(external)
             before = external.read_bytes() if external.exists() else None
             with self.assertRaises((FileExistsError, OSError, ValueError)): deliver_advisory(self.store, self.pid, 7)
-            self.assertTrue(path.is_symlink()); self.assertEqual(path.resolve(strict=False), external)
+            self.assertTrue(path.is_symlink()); self.assertEqual(path.resolve(strict=False), external.resolve(strict=False))
             if before is not None: self.assertEqual(external.read_bytes(), before)
             path.unlink()
 

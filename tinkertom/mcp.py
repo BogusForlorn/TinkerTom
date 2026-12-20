@@ -11,6 +11,20 @@ from .compact import compact
 from .navigation import read_file, symbols
 from .publication import publication_denial
 from .handover import active_marker, handover_call
+from .storage import canonical_workspace, local_storage_path, sanitize_context, workspace_path
+from .native_state import bound_session_directory
+
+
+def _helper_artifact_root(workspace):
+    """Return the caller-scoped helper root, rejecting orphan native refs."""
+    workspace = canonical_workspace(workspace)
+    reference = os.environ.get("TINKERTOM_SESSION_REF")
+    if os.environ.get("TINKERTOM_MANAGED") == "1" and reference:
+        bound = bound_session_directory(workspace, os.environ.get("TINKERTOM_PROVIDER"), reference)
+        if bound is None:
+            raise ValueError("Native MCP session reference is not associated with a verified conversation")
+        return local_storage_path(workspace, bound / "agents")
+    return local_storage_path(workspace, workspace / ".tinkertom" / "agents")
 
 
 def _closed(value, allowed, name):
@@ -19,8 +33,14 @@ def _closed(value, allowed, name):
     return value
 
 
-def bootstrap_context(workspace, config_path=None, provider=None, profile=None, helper=False, managed=False):
+def bootstrap_context(workspace, config_path=None, provider=None, profile=None, helper=False, managed=False,
+                     session_ref=None):
     """Load explicit provider context before any MCP request is handled."""
+    workspace = canonical_workspace(workspace)
+    # MCP servers are often launched from a provider process with stale
+    # project routing. Clear the whole stale context before applying explicit
+    # bootstrap fields below.
+    sanitize_context(workspace)
     if provider is not None:
         _closed(provider, {"codex", "claude"}, "provider")
     if profile is not None:
@@ -32,9 +52,10 @@ def bootstrap_context(workspace, config_path=None, provider=None, profile=None, 
     path = Path(config_path)
     if not path.is_absolute():
         path = workspace / path
-    path = path.resolve()
-    if not path.is_relative_to((workspace / ".tinkertom").resolve()):
-        raise ValueError("MCP bootstrap config must stay under the workspace .tinkertom directory")
+    try:
+        path = local_storage_path(workspace, path)
+    except ValueError as exc:
+        raise ValueError("MCP bootstrap config must stay under the workspace .tinkertom directory") from exc
     if not path.is_file():
         raise ValueError("MCP bootstrap config does not exist")
     try:
@@ -50,6 +71,23 @@ def bootstrap_context(workspace, config_path=None, provider=None, profile=None, 
     os.environ["TINKERTOM_PROFILE"] = profile
     os.environ["TINKERTOM_RTK"] = str(int(config.rtk))
     os.environ["TINKERTOM_HEADROOM"] = str(int(config.headroom))
+    if session_ref is not None:
+        if not isinstance(session_ref, str) or not session_ref or "/" in session_ref or "\\" in session_ref:
+            raise ValueError("Invalid MCP session reference")
+        # A launch reference is intentionally unresolved until the provider
+        # verifies its exact conversation identity. The safe legacy directory
+        # remains in effect until then; it is never used to bind a foreign
+        # session.
+        bound = bound_session_directory(workspace, provider, session_ref)
+        os.environ["TINKERTOM_SESSION_REF"] = session_ref
+        if bound is not None:
+            os.environ["TINKERTOM_TASK_DIR"] = str(bound)
+        else:
+            # Handshake/prewarm is allowed before identity verification, but
+            # commands must not fall through to a prior process directory.
+            os.environ.pop("TINKERTOM_TASK_DIR", None)
+    else:
+        os.environ.pop("TINKERTOM_SESSION_REF", None)
     if helper:
         os.environ["TINKERTOM_HELPER"] = "1"
     else:
@@ -117,6 +155,7 @@ TOOLS = [
 
 
 def call(name: str, args: dict, workspace: Path) -> tuple[str, bool]:
+    workspace = canonical_workspace(workspace)
     if not isinstance(args, dict):
         raise ValueError("tool arguments must be an object")
     provider = os.environ.get("TINKERTOM_PROVIDER")
@@ -169,6 +208,7 @@ def call(name: str, args: dict, workspace: Path) -> tuple[str, bool]:
     if name in {"read", "symbols"}:
         path = Path(args["path"])
         path = path if path.is_absolute() else workspace / path
+        path = workspace_path(workspace, path)
         if name == "symbols":
             return symbols(path), False
         start = args.get("start", 1)
@@ -177,13 +217,29 @@ def call(name: str, args: dict, workspace: Path) -> tuple[str, bool]:
             raise ValueError("Use a range of 1..1000 lines")
         return read_file(path, start, end, args.get("symbol")), False
     if name == "wait_status":
+        from .agents import helper_artifact_root
+        from .native_state import state_records
         records = []
-        for path in sorted((workspace / ".tinkertom/native").glob("*/state.json")):
-            data = json.loads(path.read_text())
-            records.append({"provider": path.parent.name, **{key: data.get(key) for key in ("session_id", "status", "next_run_at", "reason")},
+        for data in state_records(workspace):
+            records.append({"provider": data.get("provider"), "path": data.get("path"), **{key: data.get(key) for key in ("session_id", "status", "next_run_at", "reason")},
                             "queued_items": len(data.get("pending_input", [])) + len(data.get("pending_prompts", []))})
-        for path in sorted((workspace / ".tinkertom/agents").glob("*/state.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]:
-            data = json.loads(path.read_text())
+        helper_root = helper_artifact_root(workspace, create=False)
+        paths = []
+        if helper_root.is_dir() and not helper_root.is_symlink():
+            for path in helper_root.glob("*/state.json"):
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    paths.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+        for _mtime, path in sorted(paths, reverse=True)[:20]:
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
             records.append({"helper": path.parent.name, **{key: data.get(key) for key in ("provider", "profile", "model", "status", "next_run_at")}})
         return json.dumps(records), False
     raise ValueError(f"Unknown tool: {name}")
@@ -233,6 +289,7 @@ def response(request: dict, workspace: Path) -> dict | None:
 
 async def serve_async(workspace):
     """Keep stdin responsive to MCP cancellation while long CLI tools run."""
+    workspace = canonical_workspace(workspace)
     reader = asyncio.StreamReader(limit=1024 * 1024)
     protocol = asyncio.StreamReaderProtocol(reader)
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin.buffer)
@@ -293,7 +350,9 @@ async def serve_async(workspace):
         transport.close()
 
 
-def serve(workspace: Path, config_path=None, provider=None, profile=None, helper=False, managed=False) -> int:
-    bootstrap_context(workspace, config_path, provider, profile, helper, managed)
+def serve(workspace: Path, config_path=None, provider=None, profile=None, helper=False, managed=False,
+          session_ref=None) -> int:
+    workspace = canonical_workspace(workspace)
+    bootstrap_context(workspace, config_path, provider, profile, helper, managed, session_ref)
     asyncio.run(serve_async(workspace))
     return 0

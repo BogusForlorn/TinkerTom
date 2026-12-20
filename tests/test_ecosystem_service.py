@@ -97,7 +97,7 @@ class EcosystemServiceTests(unittest.TestCase):
         other = self.root / "other"
         other.mkdir()
         other_id = self.store.add_project(other)
-        current_id = next(p["id"] for p in projects if p["host_path"] == str(self.workspace))
+        current_id = next(p["id"] for p in projects if p["host_path"] == str(self.workspace.resolve()))
         for project_id, attempt in ((current_id, "current"), (other_id, "other")):
             self.store.create_review(project_id=project_id, github_id=7, manifest_digest="m", evidence_digest="e",
                                      attempt=attempt, status="reviewed", verdict="watch",

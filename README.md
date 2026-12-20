@@ -19,7 +19,7 @@ tinkertom native-status
 tinkertom doctor
 ```
 
-`setup.sh` configures the shell integration in your local `~/.zshrc` or `~/.bashrc`. Native Codex defaults to `gpt-daybreak-blue-latest`, approval `never`, and `workspace-write`; explicit provider flags win. Explicit `permissions = "yolo"` maps to full access. A plain native launch selects the `general` rubber-duck profile; add the exact leading `pentest` token for `authorized_security`. That mode token is consumed by TinkerTom. To pass a literal provider argument or prompt beginning with `pentest`, use the provider separator, for example `tinkertom codex -- pentest`. All following provider arguments pass through unchanged. There is no `Task for codex:` prompt or TinkerTom chat screen in native mode.
+`setup.sh` configures the shell integration in your local `~/.zshrc` or `~/.bashrc`. Native Codex defaults to `gpt-6.2-sol` with `xhigh` reasoning, approval `never`, and `workspace-write`; explicit provider flags win. Explicit `permissions = "yolo"` maps to full access. A plain native launch selects the `general` rubber-duck profile; add the exact leading `pentest` token for `authorized_security`. That mode token is consumed by TinkerTom. To pass a literal provider argument or prompt beginning with `pentest`, use the provider separator, for example `tinkertom codex -- pentest`. All following provider arguments pass through unchanged. There is no `Task for codex:` prompt or TinkerTom chat screen in native mode.
 
 For root-mode Claude, TinkerTom supplies the requested `IS_SANDBOX=1` together with `--dangerously-skip-permissions`, including on automatic retries. The variable is scoped to Claude's process environment; it does not create an OS sandbox. `--tt-standard` selects normal provider permissions.
 
@@ -197,7 +197,7 @@ Other controls in `tinkertom.toml`:
 | `claude_hook` | `true` | Automatically wrap supported simple Claude Bash calls |
 | `beads`, `delegate_coding`, `rubber_duck` | `true` | Enable local task memory, implementation workers and independent critiques |
 | `copilot_fallback`, `copilot_fallback_model` | `true`, `claude-opus-5.5` | One eligible Codex-parent Claude review fallback |
-| `codex_native_model` | `gpt-daybreak-blue-latest` | Native Codex default only |
+| `codex_native_model` | unset (`gpt-6.2-sol` for general, Daybreak for authorized security) | Optional explicit native Codex model; implicit general launches use `xhigh` reasoning |
 | `claude_pentest_model` | `claude-opus-4-6` | Native Claude pentest coordinator default |
 | `agent_timeout_seconds` | `900` | Bound each helper CLI invocation, excluding quota cooldowns |
 | `worker_max_turns` | `8` | Bound successful helper turns before coordinator intervention |

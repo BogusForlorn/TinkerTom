@@ -41,14 +41,13 @@ rubber_duck = true                 # opposite-provider CLI review
 rubber_duck_profile = "general"   # general or authorized_security
 codex_worker_model = "gpt-5.6-luna"
 claude_worker_model = "sonnet"
-codex_duck_model = "gpt-5.6-sol"
+codex_duck_model = "gpt-6.2-sol"
 claude_duck_model = "opus"
 codex_security_duck_model = "gpt-daybreak-blue-latest"
 claude_security_duck_model = "claude-opus-4-6"
 claude_pentest_model = "claude-opus-4-6"
 copilot_fallback = true
 copilot_fallback_model = "claude-opus-5.5"
-codex_native_model = "gpt-daybreak-blue-latest"
 agent_timeout_seconds = 900        # per helper CLI invocation; cooldown excluded
 worker_max_turns = 8               # successful helper turns, not quota retries
 verify = []                        # e.g. ["python -m pytest", "npm run build"]
@@ -114,6 +113,7 @@ def parser():
     mcp.add_argument("--__tinkertom-profile", dest="bootstrap_profile", help=argparse.SUPPRESS)
     mcp.add_argument("--__tinkertom-helper", dest="bootstrap_helper", action="store_true", help=argparse.SUPPRESS)
     mcp.add_argument("--__tinkertom-managed", dest="bootstrap_managed", action="store_true", help=argparse.SUPPRESS)
+    mcp.add_argument("--__tinkertom-session-ref", dest="bootstrap_session_ref", help=argparse.SUPPRESS)
     sub.add_parser("native-status", help="Show saved native UI cooldowns")
     init = sub.add_parser("init", help="Create project configuration")
     init.add_argument("--permissions", choices=["standard", "yolo"], default="standard")
@@ -153,6 +153,7 @@ def parser():
     compact_parser.add_argument("--rtk", action="store_true", help="Use RTK's supported-command rewrite first")
     compact_parser.add_argument("--no-headroom", action="store_true")
     compact_parser.add_argument("--raw", action="store_true", help="Exact uncompressed output without a footer")
+    compact_parser.add_argument("--native-cwd", action="store_true", help=argparse.SUPPRESS)
     compact_parser.add_argument("--shell", help="Execute a Bash command string, preserving its quoting")
     compact_parser.add_argument("argv", nargs=argparse.REMAINDER)
     radar = sub.add_parser("radar", help="Register and inspect the provider-neutral ecosystem radar")
@@ -377,10 +378,11 @@ def main(argv=None) -> int:
         if args.command == "mcp":
             from .mcp import serve
             return serve(workspace, args.bootstrap_config, args.bootstrap_provider, args.bootstrap_profile,
-                         args.bootstrap_helper, args.bootstrap_managed)
+                         args.bootstrap_helper, args.bootstrap_managed, args.bootstrap_session_ref)
         if args.command == "native-status":
-            for path in sorted((workspace / ".tinkertom/native").glob("*/state.json")):
-                print(path.read_text())
+            from .native_state import state_records
+            for record in state_records(workspace):
+                print(json.dumps(record))
             return 0
         if args.command == "init":
             path = workspace / "tinkertom.toml"
@@ -394,7 +396,8 @@ def main(argv=None) -> int:
             return 0
         if args.command == "compact":
             return compact(args.argv, workspace, args.max_bytes, args.timeout, use_rtk=args.rtk and os.environ.get("TINKERTOM_RTK", "1") == "1",
-                           headroom=not args.no_headroom and os.environ.get("TINKERTOM_HEADROOM", "1") == "1", raw=args.raw, shell=args.shell)
+                           headroom=not args.no_headroom and os.environ.get("TINKERTOM_HEADROOM", "1") == "1", raw=args.raw,
+                           shell=args.shell, native_cwd=args.native_cwd)
         if args.command == "radar":
             return _run_radar_command(workspace, args)
         if args.command in {"read", "symbols"}:
