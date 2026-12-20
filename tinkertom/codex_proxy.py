@@ -175,6 +175,15 @@ class CodexBridge:
         return None
 
     def _validate_workspace_params(self, params, method=None):
+        # Codex omits these optional startup fields by sending null when no
+        # --cd override was supplied.  Only the top-level thread/start fields
+        # get this compatibility treatment; null remains invalid everywhere
+        # else so nested paths and resume/fork provenance stay strict.
+        if method == "thread/start":
+            if params.get("cwd", object()) is None:
+                params.pop("cwd")
+            if params.get("runtimeWorkspaceRoots", object()) is None:
+                params.pop("runtimeWorkspaceRoots")
         if "cwd" in params:
             cwd, error = self._canonicalize_path(params["cwd"], "cwd is outside the active workspace")
             if error:

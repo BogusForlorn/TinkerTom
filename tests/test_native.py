@@ -58,6 +58,24 @@ class NativeTests(unittest.TestCase):
                                            'params': {'threadId': 'unverified', 'input': []}})
         self.assertEqual(unverified['error']['code'], -32602)
 
+    def test_codex_thread_start_allows_nullable_top_level_workspace_fields(self):
+        start = {'id': 31, 'method': 'thread/start',
+                 'params': {'cwd': None, 'runtimeWorkspaceRoots': None}}
+        self.assertIsNone(self.bridge.incoming(start))
+        self.assertEqual(start['params'], {'cwd': str(self.workspace.resolve())})
+
+        alias = {'id': 32, 'method': 'thread/start',
+                 'params': {'cwd': '.', 'runtimeWorkspaceRoots': ['.']}}
+        self.assertIsNone(self.bridge.incoming(alias))
+        self.assertEqual(alias['params']['cwd'], str(self.workspace.resolve()))
+        self.assertEqual(alias['params']['runtimeWorkspaceRoots'], [str(self.workspace.resolve())])
+
+        foreign = {'id': 33, 'method': 'thread/start',
+                   'params': {'cwd': str(self.workspace.parent)}}
+        rejected = self.bridge.incoming(foreign)
+        self.assertEqual(rejected['error']['code'], -32602)
+        self.assertIn('outside the active workspace', rejected['error']['message'])
+
     def test_codex_direct_thread_operations_require_verified_membership(self):
         self.bridge.rejected_threads.add('foreign-session')
         for method in ('thread/read', 'thread/archive'):
